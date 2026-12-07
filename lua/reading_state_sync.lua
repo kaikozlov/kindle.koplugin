@@ -346,9 +346,17 @@ end
 --- HelperClient performs the device, sidecar, and Kindle content-key checks.
 function ReadingStateSync:canUseExactNativeProgress(cde_key, source_path, document_path)
     -- Exact translation is defined only for converted EPUBs carrying the
-    -- plugin-owned data-kfx-* anchors. Direct PDFs/MOBI/etc. use catalog
-    -- percentage synchronization.
+    -- plugin-owned data-kfx-* anchors. Direct PDFs/MOBI/etc. and user-imported
+    -- DRM-free EPUBs use catalog percentage synchronization.
     if document_path ~= nil and (type(document_path) ~= "string" or not document_path:lower():match("%.epub$")) then
+        return false
+    end
+    if
+        document_path ~= nil
+        and self.virtual_library
+        and self.virtual_library.isImportedEpubPath
+        and self.virtual_library:isImportedEpubPath(document_path)
+    then
         return false
     end
     if not self.helper_client or type(self.helper_client.nativeProgressAvailable) ~= "function" then
@@ -1280,17 +1288,26 @@ function ReadingStateSync:syncBook(book)
     end
 
     -- Exact KFX coordinates can only be translated using the converted EPUB
-    -- that KOReader actually reads. Never open a second sidecar against KFX.
+    -- that KOReader actually reads. Imported DRM-free EPUBs sync via catalog
+    -- percentages. Never open a second sidecar against KFX.
     local mapped_book = self.virtual_library and self.virtual_library:getBook(source_path)
-    local cache_manager = self.virtual_library and self.virtual_library.cache_manager
-    if not mapped_book or not cache_manager then
+    if not mapped_book then
         logger.dbg("KindlePlugin: manual sync skipped; no virtual mapping for", source_path)
         return false
     end
-    local fresh, epub_path = cache_manager:isFresh(mapped_book)
-    if not fresh then
-        logger.dbg("KindlePlugin: manual sync skipped; book has no fresh cached EPUB:", source_path)
-        return false
+    local epub_path = self.virtual_library.getImportedEpubPath and self.virtual_library:getImportedEpubPath(mapped_book) or nil
+    if not epub_path then
+        local cache_manager = self.virtual_library.cache_manager
+        if not cache_manager then
+            logger.dbg("KindlePlugin: manual sync skipped; no cache manager for", source_path)
+            return false
+        end
+        local fresh
+        fresh, epub_path = cache_manager:isFresh(mapped_book)
+        if not fresh then
+            logger.dbg("KindlePlugin: manual sync skipped; book has no fresh cached EPUB:", source_path)
+            return false
+        end
     end
 
     local doc_settings = DocSettings:open(epub_path)

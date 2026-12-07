@@ -20,6 +20,7 @@ function VirtualLibrary:new(library_index)
         library_index = library_index,
         settings = {},
         cache_manager = nil,
+        import_manager = nil,
         books_by_id = {},
         books_by_real_path = {},
         mapping_attempted = false,
@@ -34,6 +35,28 @@ end
 
 function VirtualLibrary:setCacheManager(cache_manager)
     self.cache_manager = cache_manager
+end
+
+function VirtualLibrary:setImportManager(import_manager)
+    self.import_manager = import_manager
+end
+
+function VirtualLibrary:getImportedEpubPath(book)
+    if not book or not self.import_manager or not self.import_manager.hasImportedEpub then
+        return nil
+    end
+    local has_imported, imported_path = self.import_manager:hasImportedEpub(book)
+    if has_imported then
+        return imported_path
+    end
+    return nil
+end
+
+function VirtualLibrary:isImportedEpubPath(path)
+    if not path or not self.import_manager or not self.import_manager.isImportedPath then
+        return false
+    end
+    return self.import_manager:isImportedPath(path) == true
 end
 
 local function isPathWithin(path, root)
@@ -81,6 +104,12 @@ function VirtualLibrary:buildMappings(force)
                 self.books_by_real_path[cached_path] = book
             end
         end
+        if self.import_manager and self.import_manager.getImportedPaths then
+            local imported_path = self.import_manager:getImportedPaths(book)
+            if imported_path then
+                self.books_by_real_path[imported_path] = book
+            end
+        end
     end
 
     logger.info("KindlePlugin: built real-path mappings for", #books, "books")
@@ -113,11 +142,13 @@ function VirtualLibrary:getBook(path_or_id)
     if not cache_dir and self.cache_manager and self.cache_manager.getCacheDir then
         cache_dir = self.cache_manager:getCacheDir()
     end
+    local imported_dir = self.import_manager and self.import_manager.getImportedDir and self.import_manager:getImportedDir() or nil
     local should_build = type(path_or_id) == "string"
         and (
             path_or_id:match("^cc:")
             or path_or_id:match("^sha1:")
             or isPathWithin(path_or_id, cache_dir)
+            or isPathWithin(path_or_id, imported_dir)
             or isPathWithin(path_or_id, self.KINDLE_DOCUMENTS_ROOT)
             or isKindleSourcePath(path_or_id)
         )
@@ -155,6 +186,9 @@ function VirtualLibrary:isBookPrepared(book)
     if not book then
         return false
     end
+    if self:getImportedEpubPath(book) then
+        return true
+    end
     if book.open_mode == "direct" then
         return book.source_path ~= nil
     end
@@ -168,6 +202,11 @@ end
 function VirtualLibrary:resolveBookPath(book)
     if not book then
         return nil, "missing book"
+    end
+    local imported_path = self:getImportedEpubPath(book)
+    if imported_path then
+        self.books_by_real_path[imported_path] = book
+        return imported_path
     end
     if book.open_mode == "blocked" then
         return nil, book.block_reason or "conversion_failed"
@@ -203,10 +242,18 @@ function VirtualLibrary:createVirtualFolderEntry(parent_path)
     return entry
 end
 
--- Real file (and attributes) a catalog row is listed at: the fresh cached
--- EPUB when one exists, else the Kindle source. Returns nil when neither
--- exists on disk; such books become unavailable action rows, not fake files.
+-- Real file (and attributes) a catalog row is listed at: an imported DRM-free
+-- EPUB when present, else the fresh cached EPUB, else the Kindle source.
+-- Returns nil when none exists on disk; such books become unavailable action
+-- rows, not fake files.
 local function resolveListedFile(vlib, book)
+    local imported_path = vlib:getImportedEpubPath(book)
+    if imported_path then
+        local imported_attr = lfs.attributes(imported_path)
+        if imported_attr and imported_attr.mode == "file" then
+            return imported_path, imported_attr
+        end
+    end
     if book.open_mode ~= "blocked" and book.open_mode ~= "direct" and vlib.cache_manager and vlib:isBookPrepared(book) then
         local cached_path = vlib.cache_manager:getCachePaths(book)
         local cached_attr = cached_path and lfs.attributes(cached_path) or nil

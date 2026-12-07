@@ -101,7 +101,10 @@ describe("KindleLibrary native catalog controller", function()
             enable_virtual_library = true,
             cache_dir = options.cache_dir,
         })
-        local library = KindleLibrary:new(vlib, options.cache_manager)
+        local library = KindleLibrary:new(vlib, options.cache_manager, options.import_manager)
+        if options.import_manager then
+            vlib:setImportManager(options.import_manager)
+        end
         local filemanager = FileManager:new({
             dimen = Screen:getSize(),
             root_path = dir,
@@ -509,5 +512,92 @@ describe("KindleLibrary native catalog controller", function()
         assert.is_nil(find_row(fc, function(item)
             return item.is_kindle_library_return or item.kindle_book_id
         end))
+    end)
+
+    it("prompts to import matched EPUBs, opens imported copies for blocked books, and supports removal", function()
+        local ImportManager = require("lua/import_manager")
+        local import_root = make_temp_dir()
+        local import_dir = import_root .. "/import"
+        local cache_dir = import_root .. "/cache"
+        assert(lfs.mkdir(import_dir))
+        local dropped_epub = import_dir .. "/Blocked Book.epub"
+        write_file(dropped_epub, "drm-free replacement epub")
+
+        local im = ImportManager:new({
+            inspector = function(path)
+                return {
+                    path = path,
+                    filename = "Blocked Book.epub",
+                    valid = true,
+                    is_drm = false,
+                    title = "Blocked Book",
+                    authors = {},
+                    asins = {},
+                }
+            end,
+        })
+        im:setSettings({
+            import_dir = import_dir,
+            cache_dir = cache_dir,
+        })
+
+        local fixture = build_fixture(standard_books, {
+            cache_dir = cache_dir,
+            import_manager = im,
+        })
+        fastforward_ui_events()
+        local fc = fixture.file_chooser
+        assert.is_true(fixture.library:show(fixture.filemanager, true))
+
+        -- Trigger the scheduled auto-scan tick.
+        UIManager:_reset()
+        fastforward_ui_events()
+        local confirm = UIManager._shown_widgets[#UIManager._shown_widgets]
+        assert.is_truthy(confirm)
+        assert.is_truthy(confirm.text:find("Blocked Book.epub", 1, true))
+        assert.is_truthy(confirm.text:find("Blocked Book", 1, true))
+
+        confirm.ok_callback()
+
+        -- Blocked book is now listed as a real native EPUB row and opens directly.
+        local row = catalog_row(fc, "blocked")
+        assert.is_truthy(row)
+        local expected_imported = im:getImportedPaths({ id = "blocked" })
+        assert.equals(expected_imported, row.path)
+
+        local opened
+        filemanagerutil.openFile = function(ui, path)
+            opened = { ui = ui, path = path }
+        end
+        assert.is_true(fc:onMenuSelect(row))
+        assert.equals(expected_imported, opened.path)
+
+        -- Hold menu disables Clear Kindle cache and exposes Remove imported EPUB.
+        local buttons = fixture.library:fileDialogButtons(expected_imported, true)
+        assert.is_false(buttons[2].enabled)
+        local remove_btn
+        for _, btn in ipairs(buttons) do
+            if btn.text == "Remove imported EPUB" then
+                remove_btn = btn
+            end
+        end
+        assert.is_truthy(remove_btn)
+
+        -- Book info reports the imported DRM-free EPUB and original filename.
+        UIManager:_reset()
+        fixture.library:showBookInfo(fixture.vlib:getBook("blocked"))
+        local info_text = latest_info_text()
+        assert.is_truthy(info_text:find("Imported DRM-free EPUB:", 1, true))
+        assert.is_truthy(info_text:find("Blocked Book.epub", 1, true))
+
+        -- Confirming Remove imported EPUB deletes the imported copy and refreshes the chooser.
+        UIManager:_reset()
+        remove_btn.callback()
+        local remove_confirm = UIManager._shown_widgets[#UIManager._shown_widgets]
+        assert.is_truthy(remove_confirm)
+        assert.is_function(remove_confirm.ok_callback)
+        remove_confirm.ok_callback()
+        assert.is_false(im:hasImportedEpub({ id = "blocked" }))
+        assert.is_nil(catalog_row(fc, "blocked"))
     end)
 end)

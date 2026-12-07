@@ -429,6 +429,47 @@ describe("CacheManager", function()
             assert.equals("permission denied", err)
             os.execute("rm -rf " .. cache_dir)
         end)
+
+        it("preserves imported EPUBs and excludes them from converted cache stats", function()
+            local cache_dir = makeTempDir()
+            local cm = CacheManager:new({})
+            cm:setSettings({ cache_dir = cache_dir })
+
+            local converted_book = { id = "cc:converted" }
+            local imported_book = { id = "cc:imported" }
+            local conv_epub, conv_meta = cm:getCachePaths(converted_book)
+            local imp_epub = cm:getCachePaths(imported_book)
+            local imp_marker = imp_epub:gsub("%.epub$", ".import.json")
+            local scan_cache = cache_dir .. "/import_scan_cache.json"
+
+            writeRealFile(conv_epub, "converted bytes")
+            writeRealFile(conv_meta, "{}")
+            writeRealFile(imp_epub, "imported drm-free bytes")
+            writeRealFile(imp_marker, '{"original_filename":"Book.epub"}')
+            writeRealFile(scan_cache, '{"version":1,"files":{}}')
+
+            local stats = cm:getCacheStats()
+            assert.equals(1, stats.count)
+            assert.equals(#"converted bytes", stats.total_size)
+
+            -- clearBookCache must leave an imported EPUB untouched.
+            assert.is_true(cm:clearBookCache(imported_book))
+            local imp_fh = assert(_test_real_io_open(imp_epub, "rb"))
+            imp_fh:close()
+
+            -- clearAllCache removes converted files while keeping imported EPUBs and scan cache.
+            assert.is_true(cm:clearAllCache())
+            assert.is_nil(_test_real_io_open(conv_epub, "rb"))
+            assert.is_nil(_test_real_io_open(conv_meta, "rb"))
+            local imp_still = assert(_test_real_io_open(imp_epub, "rb"))
+            imp_still:close()
+            local marker_still = assert(_test_real_io_open(imp_marker, "rb"))
+            marker_still:close()
+            local scan_still = assert(_test_real_io_open(scan_cache, "rb"))
+            scan_still:close()
+
+            os.execute("rm -rf " .. cache_dir)
+        end)
     end)
 
     describe("CONVERTER_VERSION", function()

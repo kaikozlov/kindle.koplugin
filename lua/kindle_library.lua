@@ -1,4 +1,5 @@
 local BD = require("ui/bidi")
+local ConfirmBox = require("ui/widget/confirmbox")
 local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local filemanagerutil = require("apps/filemanager/filemanagerutil")
@@ -9,10 +10,11 @@ local T = require("ffi/util").template
 local KindleLibrary = {}
 KindleLibrary.__index = KindleLibrary
 
-function KindleLibrary:new(virtual_library, cache_manager)
+function KindleLibrary:new(virtual_library, cache_manager, import_manager)
     return setmetatable({
         virtual_library = virtual_library,
         cache_manager = cache_manager,
+        import_manager = import_manager,
         ui = nil,
         browsing = false,
         return_to_library_request = nil,
@@ -94,6 +96,30 @@ function KindleLibrary:buildEntries(file_chooser, force)
     return entries
 end
 
+function KindleLibrary:scanImports(books, opts)
+    if not self.import_manager then
+        return nil
+    end
+    opts = opts or {}
+    local report = self.import_manager:scanImportFolder(books, {
+        include_skipped = opts.include_skipped == true,
+    })
+    self.import_manager:promptForMatches(report, {
+        show_summary = opts.show_summary == true,
+        on_imported = function(match, dst_path)
+            if self.virtual_library and self.virtual_library.books_by_real_path and match.book then
+                self.virtual_library.books_by_real_path[dst_path] = match.book
+            end
+        end,
+        on_complete = function(summary)
+            if (summary.imported or 0) > 0 and self.ui and self:isBrowsing(self.ui.file_chooser) then
+                self.ui.file_chooser:refreshPath()
+            end
+        end,
+    })
+    return report
+end
+
 function KindleLibrary:show(ui, force)
     self:setUI(ui or self.ui)
     local file_chooser = self.ui and self.ui.file_chooser
@@ -114,6 +140,16 @@ function KindleLibrary:show(ui, force)
     self.origin_path = file_chooser.path
     self.browsing = true
     file_chooser:refreshPath()
+    if self.browsing and self.import_manager then
+        UIManager:nextTick(function()
+            if self.browsing and self.import_manager then
+                self:scanImports(books, {
+                    include_skipped = false,
+                    show_summary = false,
+                })
+            end
+        end)
+    end
     return self.browsing
 end
 
@@ -123,6 +159,19 @@ function KindleLibrary:openItem(item)
         showInfo(_("Book entry is no longer available."))
         return true
     end
+
+    local imported_path = self.virtual_library.getImportedEpubPath and self.virtual_library:getImportedEpubPath(book) or nil
+    if imported_path then
+        logger.info("KindlePlugin: requesting native open for imported EPUB:", imported_path)
+        filemanagerutil.openFile(self.ui, imported_path, function()
+            if self.browsing then
+                self:requestReturnToLibrary(self.origin_path)
+                self:leave()
+            end
+        end)
+        return true
+    end
+
     if book.open_mode == "blocked" then
         showInfo(self.virtual_library:getBlockedReasonText(book))
         return true
@@ -153,8 +202,16 @@ function KindleLibrary:showBookInfo(book)
         return true
     end
     local details = BD.auto(book.display_name or book.title or book.id)
+    local imported_path = self.virtual_library.getImportedEpubPath and self.virtual_library:getImportedEpubPath(book) or nil
+    if imported_path then
+        details = details .. "\n\n" .. _("Imported DRM-free EPUB:") .. "\n" .. BD.filepath(imported_path)
+        local meta = self.import_manager and self.import_manager.getImportedMetadata and self.import_manager:getImportedMetadata(book) or nil
+        if meta and meta.original_filename then
+            details = details .. "\n" .. T(_("Original file: %1"), BD.filename(meta.original_filename))
+        end
+    end
     details = details .. "\n\n" .. (book.source_path and BD.filepath(book.source_path) or _("Cloud-only Kindle entry"))
-    if book.open_mode == "blocked" then
+    if book.open_mode == "blocked" and not imported_path then
         details = details .. "\n\n" .. self.virtual_library:getBlockedReasonText(book)
     end
     showInfo(details)
@@ -170,7 +227,8 @@ function KindleLibrary:fileDialogButtons(file, is_file)
     local function closeDialog()
         UIManager:close(file_chooser.file_dialog)
     end
-    return {
+    local imported_path = self.virtual_library.getImportedEpubPath and self.virtual_library:getImportedEpubPath(book) or nil
+    local buttons = {
         {
             text = _("Kindle information"),
             callback = function()
@@ -180,7 +238,7 @@ function KindleLibrary:fileDialogButtons(file, is_file)
         },
         {
             text = _("Clear Kindle cache"),
-            enabled = book.open_mode ~= "direct",
+            enabled = book.open_mode ~= "direct" and not imported_path,
             callback = function()
                 closeDialog()
                 local ok, err = self.cache_manager:clearBookCache(book)
@@ -199,6 +257,27 @@ function KindleLibrary:fileDialogButtons(file, is_file)
             end,
         },
     }
+    if imported_path and self.import_manager then
+        table.insert(buttons, {
+            text = _("Remove imported EPUB"),
+            callback = function()
+                closeDialog()
+                UIManager:show(ConfirmBox:new({
+                    text = T(_("Remove the imported DRM-free EPUB for %1?"), BD.auto(book.display_name or book.title or book.id)),
+                    ok_text = _("Remove"),
+                    ok_callback = function()
+                        local ok, err = self.import_manager:removeImportedEpub(book)
+                        if not ok then
+                            showInfo(_("Failed to remove imported EPUB:\n") .. (err or _("unknown error")))
+                            return
+                        end
+                        file_chooser:refreshPath()
+                    end,
+                }))
+            end,
+        })
+    end
+    return buttons
 end
 
 return KindleLibrary
