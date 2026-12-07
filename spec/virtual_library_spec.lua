@@ -175,6 +175,52 @@ describe("VirtualLibrary real-path model", function()
         assert.equals("/cache/kfx.epub", vlib:resolveBookPath(convert))
         assert.equals(1, conversions)
     end)
+
+    it("prefers an imported DRM-free EPUB over KFX conversion and blocked status", function()
+        local kfx = { id = "cc:kfx", source_path = "/documents/book.kfx", open_mode = "convert" }
+        local blocked = { id = "cc:drm", source_path = "/documents/book.azw3", open_mode = "blocked", block_reason = "drm" }
+        local conversions = 0
+        local vlib = VirtualLibrary:new({
+            getBooks = function()
+                return { kfx, blocked }
+            end,
+        })
+        vlib:setSettings({ cache_dir = "/cache" })
+        vlib:setCacheManager({
+            getCachePaths = function(_, book)
+                return "/cache/" .. book.id .. ".epub"
+            end,
+            ensureCachedEpub = function()
+                conversions = conversions + 1
+                return "/cache/converted.epub"
+            end,
+        })
+        vlib:setImportManager({
+            getImportedDir = function()
+                return "/cache/imported"
+            end,
+            getImportedPaths = function(_, book)
+                return "/cache/imported/" .. book.id:gsub(":", "_") .. ".epub"
+            end,
+            hasImportedEpub = function(_, book)
+                return true, "/cache/imported/" .. book.id:gsub(":", "_") .. ".epub"
+            end,
+            isImportedPath = function(_, path)
+                return path:sub(1, 16) == "/cache/imported/"
+            end,
+        })
+
+        vlib:buildMappings(false)
+
+        assert.equals(kfx, vlib:getBook("/cache/imported/cc_kfx.epub"))
+        assert.is_true(vlib:isBookPrepared(kfx))
+        assert.is_true(vlib:isBookPrepared(blocked))
+        assert.equals("/cache/imported/cc_kfx.epub", vlib:resolveBookPath(kfx))
+        assert.equals("/cache/imported/cc_drm.epub", vlib:resolveBookPath(blocked))
+        assert.is_true(vlib:isImportedEpubPath("/cache/imported/cc_kfx.epub"))
+        assert.is_false(vlib:isImportedEpubPath("/cache/cc_kfx.epub"))
+        assert.equals(0, conversions)
+    end)
 end)
 
 describe("VirtualLibrary native catalog rows", function()

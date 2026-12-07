@@ -2,6 +2,7 @@
 --- Kindle Plugin Entry Point.
 --- Provides access to Kindle native library books in KOReader.
 
+local BD = require("ui/bidi")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local ConfirmBox = require("ui/widget/confirmbox")
@@ -18,6 +19,7 @@ local util = require("util")
 local CacheManager = require("lua/cache_manager")
 local FileChooserExt = require("lua/filechooser_ext")
 local HelperClient = require("lua/helper_client")
+local ImportManager = require("lua/import_manager")
 local KindleLibrary = require("lua/kindle_library")
 local LibraryIndex = require("lua/library_index")
 local OpenFileExt = require("lua/open_file_ext")
@@ -52,6 +54,7 @@ local default_settings = {
     enable_virtual_library = true,
     virtual_library_cover_path = "",
     cache_dir = DataStorage:getFullDataDir() .. "/cache/kindle.koplugin",
+    import_dir = DataStorage:getFullDataDir() .. "/cache/kindle.koplugin/import",
     index_ttl_seconds = 300,
     sync_reading_state = false,
     enable_auto_sync = true,
@@ -67,9 +70,11 @@ local helper_client = HelperClient:new()
 local library_index = LibraryIndex:new()
 local virtual_library = VirtualLibrary:new(library_index)
 local cache_manager = CacheManager:new(helper_client)
+local import_manager = ImportManager:new()
 local reading_state_sync = ReadingStateSync:new(helper_client)
-local kindle_library = KindleLibrary:new(virtual_library, cache_manager)
+local kindle_library = KindleLibrary:new(virtual_library, cache_manager, import_manager)
 virtual_library:setCacheManager(cache_manager)
+virtual_library:setImportManager(import_manager)
 reading_state_sync:setVirtualLibrary(virtual_library)
 
 local KindlePlugin = WidgetContainer:extend({
@@ -513,10 +518,20 @@ function KindlePlugin:loadSettings()
         end
     end
 
+    -- Migrate earlier dev default (plugins/kindle.koplugin/import) when unused.
+    local legacy_import_dir = DataStorage:getFullDataDir() .. "/plugins/kindle.koplugin/import"
+    if self.settings.import_dir == legacy_import_dir then
+        local lfs = require("libs/libkoreader-lfs")
+        if lfs.attributes(legacy_import_dir, "mode") ~= "directory" then
+            self.settings.import_dir = self.default_settings.import_dir
+        end
+    end
+
     helper_client:setSettings(self.settings)
     library_index:setSettings(self.settings)
     virtual_library:setSettings(self.settings)
     cache_manager:setSettings(self.settings)
+    import_manager:setSettings(self.settings)
 end
 
 --- Saves plugin settings to persistent storage.
@@ -862,6 +877,111 @@ function KindlePlugin:createCacheInfoMenuItem()
     }
 end
 
+--- Creates DRM-free EPUB import submenu (scan, status, folder configuration).
+--- @return table: Menu item configuration.
+function KindlePlugin:createImportMenuItem()
+    return {
+        text = _("Import DRM-free EPUBs"),
+        help_text = _(
+            "Drop DRM-free EPUB files into the import folder to match them to preexisting titles in your Kindle library. "
+                .. "You will be prompted to confirm each match before the file is moved."
+        ),
+        sub_item_table = {
+            {
+                text = _("Scan Import Folder"),
+                help_text = _("Scans the import folder for DRM-free EPUBs and prompts to match and move each book. Close the current book first."),
+                enabled_func = function()
+                    return not (self.ui and self.ui.document)
+                end,
+                callback = function()
+                    import_manager:ensureImportDir()
+                    local books, err = virtual_library:refresh(true)
+                    if not books then
+                        self:showInfo(_("Failed to scan Kindle library:\n") .. (err or _("unknown error")))
+                        return
+                    end
+                    kindle_library:scanImports(books, {
+                        include_skipped = true,
+                        show_summary = true,
+                    })
+                end,
+            },
+            {
+                text = _("Import Folder Status"),
+                callback = function()
+                    local import_dir = import_manager:getImportDir()
+                    local imported_stats = import_manager:getImportedStats()
+                    local books = library_index:getBooks(false) or {}
+                    local report = import_manager:scanImportFolder(books, { include_skipped = true })
+                    local lines = {
+                        _("DRM-free EPUB Import Status"),
+                        "",
+                        T(_("Import folder: %1"), BD.filepath(import_dir)),
+                        report.exists and T(_("Pending EPUB files: %1"), report.total_files) or _("Import folder does not exist yet."),
+                    }
+                    if report.total_files > 0 then
+                        table.insert(lines, T(_("  Ready to match: %1"), #report.matches))
+                        if #report.unmatched > 0 then
+                            table.insert(lines, T(_("  Unmatched: %1"), #report.unmatched))
+                        end
+                        if #report.ambiguous > 0 then
+                            table.insert(lines, T(_("  Ambiguous: %1"), #report.ambiguous))
+                        end
+                        if #report.drm > 0 then
+                            table.insert(lines, T(_("  DRM-protected (rejected): %1"), #report.drm))
+                        end
+                        if #report.invalid > 0 then
+                            table.insert(lines, T(_("  Invalid EPUBs: %1"), #report.invalid))
+                        end
+                    end
+                    table.insert(lines, "")
+                    table.insert(lines, T(_("Imported EPUBs: %1 (%2)"), imported_stats.count, util.getFriendlySize(imported_stats.total_size)))
+                    self:showInfo(table.concat(lines, "\n"))
+                end,
+                separator = true,
+            },
+            {
+                text = _("Choose Import Folder"),
+                callback = function()
+                    local current = import_manager:getImportDir()
+                    local parent = util.splitFilePathName(current)
+                    local start_path = current
+                    local lfs = require("libs/libkoreader-lfs")
+                    if lfs.attributes(start_path, "mode") ~= "directory" then
+                        if parent and parent ~= "" and lfs.attributes(parent, "mode") == "directory" then
+                            start_path = parent
+                        else
+                            start_path = Device.home_dir or "/mnt/us"
+                        end
+                    end
+                    local path_chooser = PathChooser:new({
+                        select_file = false,
+                        select_directory = true,
+                        path = start_path,
+                        onConfirm = function(dir_path)
+                            self.settings.import_dir = dir_path
+                            import_manager:setSettings(self.settings)
+                            self:saveSettings()
+                            self:showInfo(T(_("Import folder set to:\n%1"), BD.filepath(dir_path)), 3)
+                        end,
+                    })
+                    UIManager:show(path_chooser)
+                end,
+            },
+            {
+                text = _("Reset Import Folder to Default"),
+                callback = function()
+                    self.settings.import_dir = default_settings.import_dir
+                    import_manager:setSettings(self.settings)
+                    self:saveSettings()
+                    self:showInfo(T(_("Import folder reset to:\n%1"), BD.filepath(self.settings.import_dir)), 3)
+                end,
+            },
+        },
+        separator = true,
+    }
+end
+
 --- Creates about menu item showing library statistics.
 --- @return table: Menu item configuration.
 function KindlePlugin:createAboutMenuItem()
@@ -876,7 +996,9 @@ function KindlePlugin:createAboutMenuItem()
 
             if books then
                 for _, book in ipairs(books) do
-                    if book.open_mode == "convert" then
+                    if virtual_library:getImportedEpubPath(book) then
+                        direct_count = direct_count + 1
+                    elseif book.open_mode == "convert" then
                         convert_count = convert_count + 1
                     elseif book.open_mode == "direct" then
                         direct_count = direct_count + 1
@@ -887,6 +1009,7 @@ function KindlePlugin:createAboutMenuItem()
             end
 
             local cache_stats = cache_manager:getCacheStats()
+            local imported_stats = import_manager:getImportedStats()
 
             local msg = string.format(
                 _([[Kindle Virtual Library
@@ -897,14 +1020,19 @@ Total books: %d
   Blocked: %d
 
 Cached EPUBs: %d (%s)
-Cache: %s]]),
+Imported EPUBs: %d (%s)
+Cache: %s
+Import folder: %s]]),
                 total,
                 convert_count,
                 direct_count,
                 blocked_count,
                 cache_stats.count,
                 util.getFriendlySize(cache_stats.total_size),
-                self.settings.cache_dir or default_settings.cache_dir
+                imported_stats.count,
+                util.getFriendlySize(imported_stats.total_size),
+                self.settings.cache_dir or default_settings.cache_dir,
+                import_manager:getImportDir()
             )
 
             UIManager:show(InfoMessage:new({ text = msg }))
@@ -929,7 +1057,17 @@ function KindlePlugin:createRefreshLibraryMenuItem()
             if self.ui and kindle_library:isBrowsing(self.ui.file_chooser) then
                 self.ui.file_chooser:refreshPath()
             end
-            self:showInfo(_("Kindle library refreshed."), 2)
+            local prompted = false
+            if #books > 0 and not (self.ui and self.ui.document) then
+                local report = kindle_library:scanImports(books, {
+                    include_skipped = false,
+                    show_summary = false,
+                })
+                prompted = report ~= nil and #(report.matches or {}) > 0
+            end
+            if not prompted then
+                self:showInfo(_("Kindle library refreshed."), 2)
+            end
         end,
     }
 end
@@ -969,12 +1107,13 @@ function KindlePlugin:addToMainMenu(menu_items)
         self:createManualSyncMenuItem(),
         self:createSyncBehaviorMenuItem(),
         self:createCacheInfoMenuItem(),
+        self:createImportMenuItem(),
         self:createAboutMenuItem(),
     }
 
     menu_items.kindle_plugin = {
         text = _("Kindle Library"),
-        sorting_hint = "more_tools",
+        sorting_hint = "search",
         separator = true,
         sub_item_table = sub_item_table,
     }

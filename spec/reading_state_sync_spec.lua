@@ -2086,4 +2086,66 @@ describe("ReadingStateSync", function()
             assert.equals(os.date("%Y-%m-%d", os.time()), summary.modified)
         end)
     end)
+
+    describe("imported DRM-free EPUB sync", function()
+        it("disables exact KFX coordinate sync for imported EPUBs so percentage fallback runs", function()
+            local sync = ReadingStateSync:new({
+                nativeProgressAvailable = function()
+                    return true
+                end,
+            })
+            sync:setVirtualLibrary({
+                isImportedEpubPath = function(_, path)
+                    return path == "/cache/imported/cc_1.epub"
+                end,
+            })
+
+            assert.is_false(sync:canUseExactNativeProgress("B007N6JEII", "/mnt/us/documents/Book_B007N6JEII.kfx", "/cache/imported/cc_1.epub"))
+            assert.is_true(sync:canUseExactNativeProgress("B007N6JEII", "/mnt/us/documents/Book_B007N6JEII.kfx", "/cache/cc_1.epub"))
+        end)
+
+        it("includes imported EPUBs in manual syncBook without requiring a KFX conversion cache hit", function()
+            local DocSettings = require("docsettings")
+            local original_open = DocSettings.open
+            local opened_path
+            local synced_args
+            local mock_ds = createMockDocSettings("/cache/cc_1.epub", { percent_finished = 0.4 })
+            DocSettings.open = function(_, path)
+                opened_path = path
+                return mock_ds
+            end
+
+            local sync = ReadingStateSync:new({})
+            sync:setEnabled(true)
+            sync:setVirtualLibrary({
+                getBook = function()
+                    return { id = "cc:1", source_path = "/mnt/us/documents/Book_B007N6JEII.kfx" }
+                end,
+                getImportedEpubPath = function()
+                    return "/cache/cc_1.epub"
+                end,
+                cache_manager = {
+                    isFresh = function()
+                        error("imported EPUB manual sync should not require KFX cache freshness")
+                    end,
+                },
+            })
+            sync.syncBidirectional = function(_, cde_key, source_path, ds)
+                synced_args = { cde_key = cde_key, source_path = source_path, ds = ds }
+                return true
+            end
+
+            local ok = sync:syncBook({
+                location = "/mnt/us/documents/Book_B007N6JEII.kfx",
+                cde_key = "B007N6JEII",
+            })
+            DocSettings.open = original_open
+
+            assert.is_true(ok)
+            assert.equals("/cache/cc_1.epub", opened_path)
+            assert.equals("B007N6JEII", synced_args.cde_key)
+            assert.equals("/mnt/us/documents/Book_B007N6JEII.kfx", synced_args.source_path)
+            assert.equals(mock_ds, synced_args.ds)
+        end)
+    end)
 end)

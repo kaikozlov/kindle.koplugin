@@ -97,8 +97,31 @@ function CacheManager:writeMetadata(meta_path, book)
     return true
 end
 
+local function isImportedEpubPath(epub_path)
+    if type(epub_path) ~= "string" or not epub_path:lower():match("%.epub$") then
+        return false
+    end
+    return fileExists(epub_path:gsub("%.[Ee][Pp][Uu][Bb]$", ".import.json"))
+end
+
+local function isImportedMetaJsonPath(json_path)
+    if
+        type(json_path) ~= "string"
+        or not json_path:match("%.json$")
+        or json_path:match("%.import%.json$")
+        or json_path:match("%.positions%.json$")
+    then
+        return false
+    end
+    return fileExists(json_path:gsub("%.json$", ".import.json"))
+end
+
 function CacheManager:isFresh(book)
     local epub_path, meta_path = self:getCachePaths(book)
+    if fileExists(epub_path) and isImportedEpubPath(epub_path) then
+        logger.dbg("KindlePlugin: imported EPUB hit for", book.id)
+        return true, epub_path, meta_path
+    end
     if not fileExists(epub_path) or not fileExists(meta_path) then
         logger.dbg("KindlePlugin: cache miss for", book.id, "(epub or meta missing)")
         return false, epub_path, meta_path
@@ -200,7 +223,8 @@ function CacheManager:clearBookCache(book)
     local position_path = epub_path:gsub("%.epub$", ".positions.json")
     logger.info("KindlePlugin: clearing cache for", book.id)
 
-    for _, path in ipairs({ epub_path, meta_path, position_path }) do
+    local targets = isImportedEpubPath(epub_path) and { position_path } or { epub_path, meta_path, position_path }
+    for _, path in ipairs(targets) do
         if fileExists(path) then
             local ok, err = os.remove(path)
             if not ok then
@@ -227,10 +251,16 @@ function CacheManager:clearAllCache()
 
     local count = 0
     local drm_keys_path = self:getDrmKeysPath()
+    local scan_cache_path = cache_dir .. "/import_scan_cache.json"
     for file_path in output:gmatch("[^\r\n]+") do
-        -- Book-access keys have their own explicit clear action and may be
-        -- expensive or impossible to re-extract on older firmware.
-        if file_path ~= drm_keys_path then
+        -- Preserve book-access keys and user-imported DRM-free EPUBs (and their
+        -- sidecars); neither can be transparently re-created on newer firmware.
+        local preserve = file_path == drm_keys_path
+            or file_path == scan_cache_path
+            or file_path:match("%.import%.json$") ~= nil
+            or isImportedEpubPath(file_path)
+            or isImportedMetaJsonPath(file_path)
+        if not preserve then
             local ok, err = os.remove(file_path)
             if not ok then
                 return false, err or "failed to remove cache file"
@@ -242,25 +272,32 @@ function CacheManager:clearAllCache()
     return true
 end
 
---- Gets cache statistics (number of cached EPUBs and total size).
+--- Gets cache statistics (number of converted cached EPUBs and total size).
+--- User-imported DRM-free EPUBs (those with a sibling .import.json) are excluded.
 --- @return table: { count = number, total_size = number (bytes) }
 function CacheManager:getCacheStats()
     local cache_dir = self:getCacheDir()
     local stats = { count = 0, total_size = 0 }
 
-    local handle = io.popen("find " .. util.shell_escape({ cache_dir }) .. " -maxdepth 1 -type f -name '*.epub' -exec ls -l {} \\; 2>/dev/null")
-    if not handle then
+    if lfs.attributes(cache_dir, "mode") ~= "directory" then
         return stats
     end
 
-    for line in handle:lines() do
-        local size = line:match("%s(%d+)%s")
-        if size then
-            stats.count = stats.count + 1
-            stats.total_size = stats.total_size + tonumber(size)
+    local ok, iter, dir_obj = pcall(lfs.dir, cache_dir)
+    if not ok then
+        return stats
+    end
+
+    for name in iter, dir_obj do
+        if name ~= "." and name ~= ".." and name:lower():match("%.epub$") then
+            local epub_path = cache_dir .. "/" .. name
+            local attr = lfs.attributes(epub_path)
+            if attr and attr.mode == "file" and not isImportedEpubPath(epub_path) then
+                stats.count = stats.count + 1
+                stats.total_size = stats.total_size + (attr.size or 0)
+            end
         end
     end
-    handle:close()
 
     return stats
 end

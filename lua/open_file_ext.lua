@@ -40,6 +40,14 @@ function OpenFileExt:prepareKnownKindlePath(file)
         return file
     end
 
+    local imported_path = self.virtual_library.getImportedEpubPath and self.virtual_library:getImportedEpubPath(book) or nil
+    if imported_path then
+        local expected_cache = self.cache_manager and self.cache_manager:getCachePaths(book) or nil
+        if file == imported_path or (expected_cache and file == expected_cache) or (file == book.source_path and self.virtual_library:isActive()) then
+            return imported_path
+        end
+    end
+
     if book.open_mode == "blocked" then
         return nil, self.virtual_library:getBlockedReasonText(book)
     end

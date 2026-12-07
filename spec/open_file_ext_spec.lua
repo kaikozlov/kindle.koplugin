@@ -293,6 +293,59 @@ describe("OpenFileExt real-path cache refresh", function()
         os.remove(source_path)
     end)
 
+    it("opens an imported DRM-free EPUB directly without conversion or DRM extraction", function()
+        local book = {
+            id = "cc:drm",
+            source_path = "/documents/locked.kfx",
+            open_mode = "blocked",
+            block_reason = "drm",
+        }
+        local imported_path = "/cache/imported/cc_drm.epub"
+        local resolves = 0
+        local virtual_library = {
+            getBook = function(_, path)
+                if path == imported_path or path == book.source_path or path == "/cache/cc_drm.epub" then
+                    return book
+                end
+            end,
+            isActive = function()
+                return true
+            end,
+            getImportedEpubPath = function(_, candidate)
+                return candidate == book and imported_path or nil
+            end,
+            resolveBookPath = function()
+                resolves = resolves + 1
+                return "/cache/cc_drm.epub"
+            end,
+            getBlockedReasonText = function()
+                return "blocked"
+            end,
+        }
+        local cache_manager = {
+            getCachePaths = function()
+                return "/cache/cc_drm.epub"
+            end,
+            isFresh = function()
+                error("imported EPUB open must not check KFX conversion cache")
+            end,
+        }
+        local delegated = {}
+        filemanagerutil.openFile = function(_, path)
+            table.insert(delegated, path)
+            return path
+        end
+
+        OpenFileExt:init(virtual_library, cache_manager)
+        OpenFileExt:apply()
+
+        assert.equals(imported_path, filemanagerutil.openFile({}, imported_path, nil, true))
+        assert.equals(imported_path, filemanagerutil.openFile({}, book.source_path, nil, true))
+        assert.equals(imported_path, filemanagerutil.openFile({}, "/cache/cc_drm.epub", nil, true))
+        assert.same({ imported_path, imported_path, imported_path }, delegated)
+        assert.equals(0, resolves)
+    end)
+
     it("restores the original KOReader open function on stop", function()
         local sentinel = function()
             return "original"
