@@ -322,8 +322,9 @@ describe("ImportManager", function()
             local report = im:scanImportFolder({ book })
             assert.equals(1, #report.matches)
 
-            -- Pre-existing KFX conversion sidecars for this book must be cleaned on import.
-            writeFile(cache_dir .. "/cc_tog.json", '{"converter_version":"5"}')
+            -- Pre-existing KFX conversion sidecars for this book: stale .positions.json
+            -- must be removed while cc_tog.json is rewritten with imported metadata.
+            writeFile(cache_dir .. "/cc_tog.json", '{"converter_version":"2"}')
             writeFile(cache_dir .. "/cc_tog.positions.json", '{"version":1}')
 
             local imported_dst
@@ -352,9 +353,16 @@ describe("ImportManager", function()
             assert.equals(1, completed_summary.imported)
             -- Original file was moved out of import_dir.
             assert.is_nil(lfs.attributes(epub_path))
-            -- Stale KFX conversion sidecars were removed.
-            assert.is_nil(lfs.attributes(cache_dir .. "/cc_tog.json"))
+            -- Stale KFX position map was removed, and a fresh compatible cache .json was written.
             assert.is_nil(lfs.attributes(cache_dir .. "/cc_tog.positions.json"))
+            local cm = CacheManager:new({})
+            cm:setSettings({ cache_dir = cache_dir })
+            local cache_meta = cm:readMetadata(cache_dir .. "/cc_tog.json")
+            assert.is_truthy(cache_meta)
+            assert.is_true(cache_meta.imported)
+            assert.equals(CacheManager.CONVERTER_VERSION, cache_meta.converter_version)
+            assert.is_true(cm:isFresh(book))
+
             -- Managed copy exists and metadata sidecar was recorded.
             local has_imported, stored_path = im:hasImportedEpub(book)
             assert.is_true(has_imported)
@@ -368,23 +376,29 @@ describe("ImportManager", function()
             assert.equals(#"drm-free epub payload", stats.total_size)
 
             -- Clear Kindle Cache must delete converted EPUBs while preserving imported EPUBs
-            -- stored alongside them in cache_dir, and getCacheStats must exclude imported EPUBs.
-            local cm = CacheManager:new({})
-            cm:setSettings({ cache_dir = cache_dir })
+            -- and their compatible .json/.import.json sidecars, and getCacheStats must exclude imported EPUBs.
             writeFile(cache_dir .. "/cc_other.epub", "converted cache")
             assert.equals(1, cm:getCacheStats().count)
             assert.is_true(cm:clearAllCache())
             assert.is_nil(lfs.attributes(cache_dir .. "/cc_other.epub"))
             assert.is_true(im:hasImportedEpub(book))
+            assert.equals("file", lfs.attributes(cache_dir .. "/cc_tog.json", "mode"))
             assert.equals(0, cm:getCacheStats().count)
 
-            -- clearBookCache must also leave imported EPUBs untouched.
+            -- clearBookCache must also leave imported EPUBs and their cache metadata untouched.
             assert.is_true(cm:clearBookCache(book))
             assert.is_true(im:hasImportedEpub(book))
+            assert.equals("file", lfs.attributes(cache_dir .. "/cc_tog.json", "mode"))
 
-            -- Explicit removal deletes both the imported EPUB and its sidecar.
+            -- Backfill recreates missing compatible .json metadata for already-imported EPUBs.
+            assert.is_true(os.remove(cache_dir .. "/cc_tog.json"))
+            assert.equals(1, im:ensureImportedCacheMetadata({ book }))
+            assert.equals("file", lfs.attributes(cache_dir .. "/cc_tog.json", "mode"))
+
+            -- Explicit removal deletes the imported EPUB and both sidecars.
             assert.is_true(im:removeImportedEpub(book))
             assert.is_false(im:hasImportedEpub(book))
+            assert.is_nil(lfs.attributes(cache_dir .. "/cc_tog.json"))
             assert.equals(0, im:getImportedStats().count)
         end)
 

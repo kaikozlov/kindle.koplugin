@@ -97,8 +97,31 @@ function CacheManager:writeMetadata(meta_path, book)
     return true
 end
 
+local function isImportedEpubPath(epub_path)
+    if type(epub_path) ~= "string" or not epub_path:lower():match("%.epub$") then
+        return false
+    end
+    return fileExists(epub_path:gsub("%.[Ee][Pp][Uu][Bb]$", ".import.json"))
+end
+
+local function isImportedMetaJsonPath(json_path)
+    if
+        type(json_path) ~= "string"
+        or not json_path:match("%.json$")
+        or json_path:match("%.import%.json$")
+        or json_path:match("%.positions%.json$")
+    then
+        return false
+    end
+    return fileExists(json_path:gsub("%.json$", ".import.json"))
+end
+
 function CacheManager:isFresh(book)
     local epub_path, meta_path = self:getCachePaths(book)
+    if fileExists(epub_path) and isImportedEpubPath(epub_path) then
+        logger.dbg("KindlePlugin: imported EPUB hit for", book.id)
+        return true, epub_path, meta_path
+    end
     if not fileExists(epub_path) or not fileExists(meta_path) then
         logger.dbg("KindlePlugin: cache miss for", book.id, "(epub or meta missing)")
         return false, epub_path, meta_path
@@ -191,13 +214,6 @@ function CacheManager:ensureCachedEpub(book)
     return result.output_path or epub_path
 end
 
-local function isImportedEpubPath(epub_path)
-    if type(epub_path) ~= "string" or not epub_path:lower():match("%.epub$") then
-        return false
-    end
-    return fileExists(epub_path:gsub("%.[Ee][Pp][Uu][Bb]$", ".import.json"))
-end
-
 function CacheManager:getDrmKeysPath()
     return self:getCacheDir() .. "/drm_keys.json"
 end
@@ -207,7 +223,7 @@ function CacheManager:clearBookCache(book)
     local position_path = epub_path:gsub("%.epub$", ".positions.json")
     logger.info("KindlePlugin: clearing cache for", book.id)
 
-    local targets = isImportedEpubPath(epub_path) and { meta_path, position_path } or { epub_path, meta_path, position_path }
+    local targets = isImportedEpubPath(epub_path) and { position_path } or { epub_path, meta_path, position_path }
     for _, path in ipairs(targets) do
         if fileExists(path) then
             local ok, err = os.remove(path)
@@ -243,6 +259,7 @@ function CacheManager:clearAllCache()
             or file_path == scan_cache_path
             or file_path:match("%.import%.json$") ~= nil
             or isImportedEpubPath(file_path)
+            or isImportedMetaJsonPath(file_path)
         if not preserve then
             local ok, err = os.remove(file_path)
             if not ok then

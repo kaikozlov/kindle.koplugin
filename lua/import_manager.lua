@@ -15,6 +15,7 @@ local util = require("util")
 local _ = require("gettext")
 local T = require("ffi/util").template
 
+local CacheManager = require("lua/cache_manager")
 local EpubMetadata = require("lua/lib/epub_metadata")
 
 local ImportManager = {}
@@ -744,6 +745,52 @@ end
 -- Importing (moving) and removing matched EPUBs
 -- ---------------------------------------------------------------------------
 
+local function writeCompatibleCacheMeta(epub_path, book)
+    local cache_meta_path = epub_path:gsub("%.epub$", ".json")
+    local source_mtime, source_size
+    if book and type(book.source_path) == "string" and book.source_path ~= "" then
+        local attr = lfs.attributes(book.source_path)
+        if attr and attr.mode == "file" then
+            source_mtime = attr.modification
+            source_size = attr.size
+        end
+    end
+    local handle = io.open(cache_meta_path, "wb")
+    if not handle then
+        return false
+    end
+    handle:write(json.encode({
+        imported = true,
+        converter_version = CacheManager.CONVERTER_VERSION,
+        source_mtime = source_mtime,
+        source_size = source_size,
+    }))
+    handle:close()
+    return true
+end
+
+--- Ensure already-imported EPUBs also have a compatible cache metadata .json
+--- sidecar so external browsers/shelves (such as bookshelf.koplugin) recognize
+--- them as already prepared and do not show a first-time conversion prompt.
+function ImportManager:ensureImportedCacheMetadata(books)
+    if type(books) ~= "table" then
+        return 0
+    end
+    local updated = 0
+    for _, book in ipairs(books) do
+        local has_imported, epub_path = self:hasImportedEpub(book)
+        if has_imported and epub_path then
+            local cache_meta_path = epub_path:gsub("%.epub$", ".json")
+            if lfs.attributes(cache_meta_path, "mode") ~= "file" then
+                if writeCompatibleCacheMeta(epub_path, book) then
+                    updated = updated + 1
+                end
+            end
+        end
+    end
+    return updated
+end
+
 --- Move a confirmed EPUB match into plugin-managed storage for the matched book.
 --- @param match table: Entry from scanImportFolder().matches.
 --- @return string|nil: Destination EPUB path on success.
@@ -777,13 +824,13 @@ function ImportManager:importMatch(match)
         meta_handle:close()
     end
 
-    -- Clear any stale KFX conversion sidecars for this cc.db entry so exact
-    -- KFX position maps from an earlier conversion cannot be misapplied.
-    local base_path = dst_epub:gsub("%.epub$", "")
-    for _, stale_path in ipairs({ base_path .. ".json", base_path .. ".positions.json" }) do
-        if lfs.attributes(stale_path, "mode") == "file" then
-            os.remove(stale_path)
-        end
+    -- Write a compatible cache metadata sidecar (cc_<uuid>.json) so external
+    -- browsers/shelves see this book as already prepared, while removing any
+    -- stale KFX .positions.json so old KFX anchors cannot be misapplied.
+    writeCompatibleCacheMeta(dst_epub, match.book)
+    local stale_positions = dst_epub:gsub("%.epub$", ".positions.json")
+    if lfs.attributes(stale_positions, "mode") == "file" then
+        os.remove(stale_positions)
     end
 
     -- Evict moved file from scan cache and skip list.
@@ -810,7 +857,8 @@ function ImportManager:removeImportedEpub(book)
     if lfs.attributes(meta_path, "mode") ~= "file" then
         return true
     end
-    for _, path in ipairs({ epub_path, meta_path }) do
+    local cache_meta_path = epub_path:gsub("%.epub$", ".json")
+    for _, path in ipairs({ epub_path, meta_path, cache_meta_path }) do
         if lfs.attributes(path, "mode") == "file" then
             local ok, err = os.remove(path)
             if not ok then

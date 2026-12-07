@@ -1,5 +1,7 @@
 local BD = require("ui/bidi")
+local BookList = require("ui/widget/booklist")
 local ConfirmBox = require("ui/widget/confirmbox")
+local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local filemanagerutil = require("apps/filemanager/filemanagerutil")
@@ -96,11 +98,23 @@ function KindleLibrary:buildEntries(file_chooser, force)
     return entries
 end
 
+local function invalidateBrowserMetadata()
+    BookList.book_info_cache = {}
+    UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
+    UIManager:broadcastEvent(Event:new("InvalidateMetadataCache"))
+end
+
 function KindleLibrary:scanImports(books, opts)
     if not self.import_manager then
         return nil
     end
     opts = opts or {}
+    if opts.include_skipped and self.import_manager.ensureImportedCacheMetadata then
+        local backfilled = self.import_manager:ensureImportedCacheMetadata(books)
+        if backfilled and backfilled > 0 then
+            invalidateBrowserMetadata()
+        end
+    end
     local report = self.import_manager:scanImportFolder(books, {
         include_skipped = opts.include_skipped == true,
     })
@@ -112,8 +126,11 @@ function KindleLibrary:scanImports(books, opts)
             end
         end,
         on_complete = function(summary)
-            if (summary.imported or 0) > 0 and self.ui and self:isBrowsing(self.ui.file_chooser) then
-                self.ui.file_chooser:refreshPath()
+            if (summary.imported or 0) > 0 then
+                invalidateBrowserMetadata()
+                if self.ui and self:isBrowsing(self.ui.file_chooser) then
+                    self.ui.file_chooser:refreshPath()
+                end
             end
         end,
     })
@@ -271,6 +288,7 @@ function KindleLibrary:fileDialogButtons(file, is_file)
                             showInfo(_("Failed to remove imported EPUB:\n") .. (err or _("unknown error")))
                             return
                         end
+                        invalidateBrowserMetadata()
                         file_chooser:refreshPath()
                     end,
                 }))

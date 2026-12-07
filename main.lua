@@ -996,7 +996,9 @@ function KindlePlugin:createAboutMenuItem()
 
             if books then
                 for _, book in ipairs(books) do
-                    if book.open_mode == "convert" then
+                    if virtual_library:getImportedEpubPath(book) then
+                        direct_count = direct_count + 1
+                    elseif book.open_mode == "convert" then
                         convert_count = convert_count + 1
                     elseif book.open_mode == "direct" then
                         direct_count = direct_count + 1
