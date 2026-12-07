@@ -25,10 +25,10 @@ A KOReader plugin that lets you read the books in your Kindle's native library d
 2. Browse your books and tap to read
 3. The first open takes a while — the book is prepared on-device. After that it opens instantly. A "Preparing…" message shows while this happens; large books can take several minutes on older devices.
 
-The library can also be opened via **Menu → Tools → More tools → Kindle Library → Browse Kindle Library**, or bound to a gesture or profile through KOReader's Dispatcher ("Kindle Library" action).
+The library can also be opened via **Menu → Search → Kindle Library → Browse Kindle Library**, or bound to a gesture or profile through KOReader's Dispatcher ("Kindle Library" action).
 
 **Syncing reading progress:**
-1. Go to **Menu → Tools → More tools → Kindle Library → Sync reading state with Kindle** to enable sync (works in the file browser and inside a book)
+1. Go to **Menu → Search → Kindle Library → Sync reading state with Kindle** to enable sync (works in the file browser and inside a book)
 2. Open **Sync behavior** and enable **Enable sync FROM Kindle TO KOReader** — this is off by default, and without it no sync from Kindle ever happens. Sync TO Kindle is on by default and applies silently.
 3. Choose what to do when one side has newer or older progress under the **FROM/TO Kindle sync settings** entries. Each case can be set to **Always sync**, **Ask me**, or **Never**.
 
@@ -38,9 +38,17 @@ If both KOReader and Kindle moved independently since the last sync, you'll get 
 
 > **Note:** if you enable sync while a Kindle book is already open, that reading session won't write back on close. Reopen the book once so its opening state can be reconciled first.
 
+**Importing DRM-free EPUBs:**
+If on-device DRM extraction is unavailable (for example on newer Kindle firmware such as 5.20.2+), you can supply your own DRM-free EPUB copies for titles already in your Kindle library:
+1. Drop DRM-free `.epub` files into `/mnt/us/koreader/cache/kindle.koplugin/import/` (or configure a custom folder via **Menu → Search → Kindle Library → Import DRM-free EPUBs → Choose Import Folder**)
+2. Open or refresh **Kindle Library** (or run **Import DRM-free EPUBs → Scan Import Folder** manually)
+3. Review each match confirmation popup (showing the EPUB details and matched Kindle title) and tap **Import** to move the file to the matched `cc.db` cache path (`cache/kindle.koplugin/cc_<p_uuid>.epub`)
+
+Imported EPUBs are never deleted by **Clear Kindle Cache**, open directly in KOReader without KFX conversion or DRM extraction, and can be removed per-book from the file hold menu (**Remove imported EPUB**). DRM-protected EPUBs are rejected during scanning.
+
 ### Settings
 
-Menu locations: **Menu → Tools → More tools → Kindle Library**
+Menu locations: **Menu → Search → Kindle Library**
 
 | Setting | Description |
 | ------- | ----------- |
@@ -53,7 +61,8 @@ Menu locations: **Menu → Tools → More tools → Kindle Library**
 | Virtual Library Enabled | Show the Kindle Library folder in the file browser |
 | Virtual Library Folder Cover | Set a custom cover image for the folder entry |
 | Clear Book Keys | Clear cached per-book keys; re-extracted when needed |
-| Clear Kindle Cache | Delete all prepared books; disabled while a book is open |
+| Clear Kindle Cache | Delete all prepared books (preserves imported EPUBs); disabled while a book is open |
+| Import DRM-free EPUBs | Scan the import folder, view status, or configure the import folder path |
 | Refresh Kindle Index | Rescan the on-device library for new/removed books |
 
 ### Troubleshooting

@@ -230,6 +230,60 @@ describe("KindlePlugin", function()
         assert.is_truthy(info.text:match("file browser"))
     end)
 
+    it("exposes DRM-free EPUB import menu actions and gates manual scan while reading", function()
+        local instance = newPlugin({ sync_reading_state = false }, {
+            document = { file = "/tmp/book.epub" },
+            doc_settings = {},
+            menu = { registerToMainMenu = function() end },
+        })
+        local menu_items = {}
+        instance:addToMainMenu(menu_items)
+        assert.equals("search", menu_items.kindle_plugin.sorting_hint)
+        local items = assert(menu_items.kindle_plugin.sub_item_table)
+
+        local import_menu
+        for _, item in ipairs(items) do
+            if item.text == "Import DRM-free EPUBs" then
+                import_menu = item
+                break
+            end
+        end
+        assert.is_truthy(import_menu)
+        assert.is_truthy(import_menu.sub_item_table)
+        assert.equals("Scan Import Folder", import_menu.sub_item_table[1].text)
+        assert.is_false(import_menu.sub_item_table[1].enabled_func())
+        assert.equals("Import Folder Status", import_menu.sub_item_table[2].text)
+
+        -- In FileManager (no open document), Scan Import Folder is enabled.
+        instance.ui.document = nil
+        assert.is_true(import_menu.sub_item_table[1].enabled_func())
+
+        -- Import Folder Status reports the configured folder and stats without error.
+        LibraryIndex.getBooks = function()
+            return {}
+        end
+        UIManager:_reset()
+        import_menu.sub_item_table[2].callback()
+        local status_info = UIManager._shown_widgets[#UIManager._shown_widgets]
+        assert.is_truthy(status_info)
+        assert.is_truthy(status_info.text:find("DRM-free EPUB Import Status", 1, true))
+
+        -- Reset Import Folder to Default restores the cache/kindle.koplugin/import path.
+        instance.settings.import_dir = "/custom/import/path"
+        import_menu.sub_item_table[4].callback()
+        assert.is_truthy(instance.settings.import_dir:match("cache/kindle%.koplugin/import$"))
+    end)
+
+    it("migrates unused legacy plugins/kindle.koplugin/import setting to cache/kindle.koplugin/import", function()
+        local DataStorage = require("datastorage")
+        local legacy_dir = DataStorage:getFullDataDir() .. "/plugins/kindle.koplugin/import"
+        local instance = newPlugin({
+            enable_virtual_library = false,
+            import_dir = legacy_dir,
+        })
+        assert.equals(DataStorage:getFullDataDir() .. "/cache/kindle.koplugin/import", instance.settings.import_dir)
+    end)
+
     it("does not arm an unreconciled close push when sync is enabled mid-book", function()
         local instance = newPlugin({ sync_reading_state = false }, {
             document = { file = "/tmp/book.epub" },
