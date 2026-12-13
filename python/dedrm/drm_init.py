@@ -247,6 +247,69 @@ def _try_account_secret_derivation(kfx_path, voucher_path, serial, secrets):
     return None
 
 
+def _try_legacy_derivation(kfx_path, voucher_path, serial, secrets):
+    """Derive a pre-10001 VoucherEnvelope with the bundled ion decoder.
+
+    Versions such as 5 or 11 use the legacy shared-secret scheme (serial and
+    optional account secret) and are already implemented by
+    ``ion.DrmIonVoucher``. The SDK hook can no longer reach that code on 5.20.x,
+    so run it here when the envelope version is outside the 10001+ range.
+    """
+    try:
+        with open(voucher_path, "rb") as voucher_file:
+            voucher_data = voucher_file.read()
+    except OSError:
+        return None
+
+    info = None
+    try:
+        info = _parse_voucher_envelope(voucher_data)
+    except Exception:
+        info = None
+    if not info or info["version"] in voucher_v4.NEW_KEY_DERIVATION_VERSIONS:
+        return None
+
+    from dedrm import ion
+
+    candidate_secrets = []
+    for value in secrets or []:
+        if isinstance(value, bytes):
+            try:
+                value = value.decode("ascii")
+            except UnicodeDecodeError:
+                continue
+        if value not in candidate_secrets:
+            candidate_secrets.append(value)
+        for secret in voucher_v4.unwrap_account_secrets(value):
+            if isinstance(secret, bytes):
+                try:
+                    secret = secret.decode("ascii")
+                except UnicodeDecodeError:
+                    continue
+            if secret not in candidate_secrets:
+                candidate_secrets.append(secret)
+    if not candidate_secrets:
+        candidate_secrets = [""]
+
+    for secret in candidate_secrets:
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                voucher = ion.DrmIonVoucher(
+                    BytesIO(voucher_data), serial, secret
+                )
+                voucher.parse()
+                voucher.decryptvoucher()
+            page_key = voucher.secretkey
+        except Exception:
+            continue
+        if not page_key or len(page_key) != 16:
+            continue
+        valid, _ = _validate_page_key(kfx_path, page_key)
+        if valid:
+            return bytes(page_key)
+    return None
+
+
 def _try_stage_derivation(kfx_path, voucher_path, serial, secrets):
     """Derive a page key with the ported KFX stage engines.
 
@@ -532,7 +595,24 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
             "extractor": "account_secret",
         }
 
-    # Step 4: Newer devices use voucher generations that are not ION
+    # Step 4: Legacy envelopes (VoucherEnvelope@... below 10001, e.g. version
+    # 11 with only CLIENT_ID) use the shared-secret scheme already implemented
+    # by ion.DrmIonVoucher. The SDK hook no longer reaches it on 5.20.x.
+    legacy_key = _try_legacy_derivation(
+        kfx_path, voucher_path, serial, secrets
+    )
+    if legacy_key:
+        book_id, key_ids = _cache_page_key(
+            cache_dir, serial, kfx_path, voucher_path, None, legacy_key
+        )
+        return {
+            "ok": True,
+            "book_id": book_id,
+            "encryption_key_ids": key_ids,
+            "extractor": "legacy",
+        }
+
+    # Step 5: Newer devices use voucher generations that are not ION
     # VoucherEnvelope documents. The stage engines derive those from their
     # outer tag; they need no JVM either.
     stage_key = _try_stage_derivation(kfx_path, voucher_path, serial, secrets)
@@ -548,7 +628,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
         }
 
     with _temporary_key_log() as key_log_path:
-        # Step 5: Run the Java extractor with just this voucher. The probe
+        # Step 6: Run the Java extractor with just this voucher. The probe
         # stops the per-secret iteration as soon as one run's captured keys
         # actually decrypt this book's voucher.
         try:
@@ -567,7 +647,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
                 kfx_path, voucher_path, plugin_dir, cache_dir, serial, error
             )
 
-        # Step 6: Parse captured keys
+        # Step 7: Parse captured keys
         keys = _parse_captured_keys(key_log_path)
         if not keys:
             return _native_book_fallback(
@@ -579,7 +659,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
                 "no keys captured from device",
             )
 
-        # Step 7: Extract page key
+        # Step 8: Extract page key
         voucher_key = _find_voucher_key(voucher_path, keys)
         if voucher_key is None:
             return _native_book_fallback(
@@ -616,7 +696,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
 
         book_id = _derive_book_id(voucher_path)
 
-        # Step 8: Update drm_keys.json (merge into existing or create new)
+        # Step 9: Update drm_keys.json (merge into existing or create new)
         book_id, key_ids = _cache_page_key(
             cache_dir, serial, kfx_path, voucher_path, voucher_key, page_key
         )

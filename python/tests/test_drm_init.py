@@ -746,5 +746,103 @@ class StageDerivationTests(unittest.TestCase):
             self.assertEqual("70" * 16, cache["keys"]["key-id"]["page_key_128"])
 
 
+class LegacyDerivationTests(unittest.TestCase):
+    """Pre-10001 envelopes use the bundled ion.DrmIonVoucher decoder."""
+
+    def test_legacy_voucher_uses_drm_ion_voucher(self):
+        from dedrm import ion
+
+        class FakeVoucher:
+            def __init__(self, data, serial, secret):
+                self.secretkey = b"p" * 16
+
+            def parse(self):
+                pass
+
+            def decryptvoucher(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voucher_path = os.path.join(tmpdir, "voucher")
+            with open(voucher_path, "wb") as voucher_file:
+                voucher_file.write(b"legacy-envelope")
+
+            with mock.patch.object(
+                drm_init,
+                "_parse_voucher_envelope",
+                return_value={
+                    "version": 11,
+                    "lock_parameters": ["CLIENT_ID"],
+                    "voucher_id": "",
+                },
+            ), mock.patch.object(
+                ion, "DrmIonVoucher", FakeVoucher
+            ), mock.patch.object(
+                drm_init, "_validate_page_key", return_value=(True, None)
+            ):
+                key = drm_init._try_legacy_derivation(
+                    "/book.kfx", voucher_path, "SERIAL", []
+                )
+
+            self.assertEqual(b"p" * 16, key)
+
+    def test_legacy_path_skips_10001_plus_versions(self):
+        from dedrm import ion
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voucher_path = os.path.join(tmpdir, "voucher")
+            with open(voucher_path, "wb") as voucher_file:
+                voucher_file.write(b"modern-envelope")
+
+            with mock.patch.object(
+                drm_init,
+                "_parse_voucher_envelope",
+                return_value={
+                    "version": 10005,
+                    "lock_parameters": ["ACCOUNT_SECRET", "CLIENT_ID"],
+                    "voucher_id": "",
+                },
+            ), mock.patch.object(ion, "DrmIonVoucher") as voucher_class:
+                self.assertIsNone(
+                    drm_init._try_legacy_derivation(
+                        "/book.kfx", voucher_path, "SERIAL", []
+                    )
+                )
+            voucher_class.assert_not_called()
+
+    def test_extract_book_key_uses_legacy_before_stage(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kfx_path = os.path.join(tmpdir, "book.kfx")
+            voucher_path = os.path.join(tmpdir, "book.sdr", "assets", "voucher")
+            page_key = b"p" * 16
+
+            with mock.patch.object(
+                drm_init, "_find_voucher_for_kfx", return_value=voucher_path
+            ), mock.patch.object(
+                drm_init, "_read_device_serial", return_value="SERIAL"
+            ), mock.patch.object(
+                drm_init, "_read_account_secrets", return_value=[]
+            ), mock.patch.object(
+                drm_init, "_try_account_secret_derivation", return_value=None
+            ), mock.patch.object(
+                drm_init, "_try_legacy_derivation", return_value=page_key
+            ), mock.patch.object(
+                drm_init, "_try_stage_derivation"
+            ) as stage, mock.patch.object(
+                drm_init, "_encryption_key_ids_for_book", return_value=["key-id"]
+            ), mock.patch.object(
+                drm_init, "_extract_keys_with_hook"
+            ) as hook:
+                result = drm_init.extract_book_key(kfx_path, tmpdir, tmpdir)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual("legacy", result["extractor"])
+            stage.assert_not_called()
+            hook.assert_not_called()
+            with open(os.path.join(tmpdir, "drm_keys.json")) as cache_file:
+                cache = json.load(cache_file)
+            self.assertEqual("70" * 16, cache["keys"]["key-id"]["page_key_128"])
+
+
 if __name__ == "__main__":
     unittest.main()
