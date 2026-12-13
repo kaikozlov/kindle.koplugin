@@ -60,6 +60,8 @@ Menu locations: **Menu → Tools → More tools → Kindle Library**
 
 **"This Kindle firmware cannot extract this book's access key by itself"** means the plugin could not obtain the key needed to open that DRM-protected book.
 
+Firmware 5.20.x keeps voucher crypto inside the SDK's own `libYJSDK-shared.so` (statically linked OpenSSL 3), so the `LD_PRELOAD` key-capture hook no longer sees any calls, and current vouchers are keyed on the account secret instead of the device serial alone. The plugin derives that voucher key itself in Python, so no hook or JVM is needed. A book that still fails this way has a voucher that no longer matches the Kindle's current account credentials — the stock SDK rejects the same file with `ErrorCode:48`. Open that book once in the stock Kindle reader while online (or download it again) to refresh the voucher.
+
 v0.0.6 supports both the legacy Kindle Java runtime (`/usr/java/bin/cvm`) and the newer Java runtime (`/usr/java/bin/java`, including Java 21 firmware) directly. If the built-in Java extraction path is unavailable or fails, the plugin can automatically fall back to a compatible native extractor from Satsuoni/Jadehawk's `kfxdedrm` tooling when installed at either of these locations:
 
 - `/mnt/us/extensions/kfxdedrm/bin/`
