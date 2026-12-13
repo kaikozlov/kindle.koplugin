@@ -667,5 +667,84 @@ class AccountSecretDerivationTests(unittest.TestCase):
             )
 
 
+class StageDerivationTests(unittest.TestCase):
+    """New-generation vouchers are derived by the ported stage engines."""
+
+    def test_stage_engine_key_is_validated_and_returned(self):
+        from dedrm import kfx_stages
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voucher_path = os.path.join(tmpdir, "voucher")
+            with open(voucher_path, "wb") as voucher_file:
+                voucher_file.write(b"new-generation-envelope")
+
+            with mock.patch.object(
+                drm_init.voucher_v4,
+                "unwrap_account_secrets",
+                return_value=[b"secret"],
+            ), mock.patch.object(
+                kfx_stages, "classify", return_value="newest"
+            ), mock.patch.object(
+                kfx_stages, "derive", return_value=b"p" * 16
+            ) as derive, mock.patch.object(
+                drm_init, "_validate_page_key", return_value=(True, None)
+            ):
+                key = drm_init._try_stage_derivation(
+                    "/book.kfx", voucher_path, "SERIAL", [b"acsr"]
+                )
+
+            self.assertEqual(b"p" * 16, key)
+            self.assertEqual(1, derive.call_count)
+            credentials = derive.call_args[0][2]
+            self.assertEqual(["SERIAL"], credentials["client_id"])
+            self.assertEqual(["secret"], credentials["account_secret"])
+
+    def test_unknown_envelope_is_left_to_the_other_paths(self):
+        from dedrm import kfx_stages
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voucher_path = os.path.join(tmpdir, "voucher")
+            with open(voucher_path, "wb") as voucher_file:
+                voucher_file.write(b"not-a-stage-envelope")
+
+            with mock.patch.object(kfx_stages, "classify", return_value=None):
+                self.assertIsNone(
+                    drm_init._try_stage_derivation(
+                        "/book.kfx", voucher_path, "SERIAL", []
+                    )
+                )
+
+    def test_extract_book_key_uses_stage_engine_before_the_sdk(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kfx_path = os.path.join(tmpdir, "book.kfx")
+            voucher_path = os.path.join(tmpdir, "book.sdr", "assets", "voucher")
+            page_key = b"p" * 16
+
+            with mock.patch.object(
+                drm_init, "_find_voucher_for_kfx", return_value=voucher_path
+            ), mock.patch.object(
+                drm_init, "_read_device_serial", return_value="SERIAL"
+            ), mock.patch.object(
+                drm_init, "_read_account_secrets", return_value=[]
+            ), mock.patch.object(
+                drm_init, "_try_account_secret_derivation", return_value=None
+            ), mock.patch.object(
+                drm_init, "_try_stage_derivation", return_value=page_key
+            ), mock.patch.object(
+                drm_init, "_encryption_key_ids_for_book", return_value=["key-id"]
+            ), mock.patch.object(
+                drm_init, "_extract_keys_with_hook"
+            ) as hook:
+                result = drm_init.extract_book_key(kfx_path, tmpdir, tmpdir)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual("stage_engine", result["extractor"])
+            self.assertEqual(["key-id"], result["encryption_key_ids"])
+            hook.assert_not_called()
+            with open(os.path.join(tmpdir, "drm_keys.json")) as cache_file:
+                cache = json.load(cache_file)
+            self.assertEqual("70" * 16, cache["keys"]["key-id"]["page_key_128"])
+
+
 if __name__ == "__main__":
     unittest.main()

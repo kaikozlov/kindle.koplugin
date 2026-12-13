@@ -247,6 +247,75 @@ def _try_account_secret_derivation(kfx_path, voucher_path, serial, secrets):
     return None
 
 
+def _try_stage_derivation(kfx_path, voucher_path, serial, secrets):
+    """Derive a page key with the ported KFX stage engines.
+
+    Newer devices receive voucher generations that are not an ION
+    ``VoucherEnvelope@...`` document. The stage engines classify the envelope
+    by its outer annotation tag and derive the content key from the same
+    account secret and client id, covering the generations the 10001+
+    derivation cannot parse. Returns the validated 16-byte page key or None.
+    """
+    try:
+        from dedrm import kfx_stages
+    except Exception:
+        return None
+
+    try:
+        with open(voucher_path, "rb") as voucher_file:
+            voucher_data = voucher_file.read()
+    except OSError:
+        return None
+
+    try:
+        family = kfx_stages.classify(voucher_data)
+    except Exception:
+        return None
+    if family is None:
+        try:
+            print(
+                "KindlePlugin: voucher not claimed by stage engines:",
+                kfx_stages.signatures(voucher_data),
+                file=sys.stderr,
+            )
+        except Exception:
+            pass
+        return None
+
+    account_secrets = []
+    for value in secrets or []:
+        for secret in voucher_v4.unwrap_account_secrets(value):
+            if isinstance(secret, bytes):
+                try:
+                    secret = secret.decode("ascii")
+                except UnicodeDecodeError:
+                    continue
+            if secret not in account_secrets:
+                account_secrets.append(secret)
+    if not account_secrets:
+        account_secrets = [""]
+
+    credentials = {"client_id": [serial], "account_secret": account_secrets}
+    try:
+        page_key = kfx_stages.derive(family, voucher_data, credentials)
+    except Exception as error:
+        print(
+            "KindlePlugin: stage derivation failed:",
+            family,
+            type(error).__name__,
+            error,
+            file=sys.stderr,
+        )
+        return None
+    if not page_key or len(page_key) != 16:
+        return None
+
+    valid, _ = _validate_page_key(kfx_path, page_key)
+    if not valid:
+        return None
+    return bytes(page_key)
+
+
 def _cache_page_key(cache_dir, serial, kfx_path, voucher_path, voucher_key, page_key):
     """Record a page key in drm_keys.json and return its book and key ids."""
     book_id = _derive_book_id(voucher_path)
@@ -463,8 +532,23 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
             "extractor": "account_secret",
         }
 
+    # Step 4: Newer devices use voucher generations that are not ION
+    # VoucherEnvelope documents. The stage engines derive those from their
+    # outer tag; they need no JVM either.
+    stage_key = _try_stage_derivation(kfx_path, voucher_path, serial, secrets)
+    if stage_key:
+        book_id, key_ids = _cache_page_key(
+            cache_dir, serial, kfx_path, voucher_path, None, stage_key
+        )
+        return {
+            "ok": True,
+            "book_id": book_id,
+            "encryption_key_ids": key_ids,
+            "extractor": "stage_engine",
+        }
+
     with _temporary_key_log() as key_log_path:
-        # Step 4: Run the Java extractor with just this voucher. The probe
+        # Step 5: Run the Java extractor with just this voucher. The probe
         # stops the per-secret iteration as soon as one run's captured keys
         # actually decrypt this book's voucher.
         try:
@@ -483,7 +567,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
                 kfx_path, voucher_path, plugin_dir, cache_dir, serial, error
             )
 
-        # Step 5: Parse captured keys
+        # Step 6: Parse captured keys
         keys = _parse_captured_keys(key_log_path)
         if not keys:
             return _native_book_fallback(
@@ -495,7 +579,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
                 "no keys captured from device",
             )
 
-        # Step 6: Extract page key
+        # Step 7: Extract page key
         voucher_key = _find_voucher_key(voucher_path, keys)
         if voucher_key is None:
             return _native_book_fallback(
@@ -532,7 +616,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
 
         book_id = _derive_book_id(voucher_path)
 
-        # Step 7: Update drm_keys.json (merge into existing or create new)
+        # Step 8: Update drm_keys.json (merge into existing or create new)
         book_id, key_ids = _cache_page_key(
             cache_dir, serial, kfx_path, voucher_path, voucher_key, page_key
         )
