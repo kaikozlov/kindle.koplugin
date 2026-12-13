@@ -560,5 +560,112 @@ class DeviceSerialTests(unittest.TestCase):
                 drm_init._read_device_serial()
 
 
+class AccountSecretDerivationTests(unittest.TestCase):
+    """Versions 10001+ are keyed on the account secret, not the serial."""
+
+    @staticmethod
+    def wrap_secret(secret, iv=bytes(range(16))):
+        import base64
+
+        from Crypto.Cipher import AES
+
+        padding = 16 - (len(secret) % 16)
+        body = secret + bytes([padding]) * padding
+        ciphertext = AES.new(
+            drm_init.voucher_v4.ACSR_WRAP_KEY, AES.MODE_CBC, iv
+        ).encrypt(body)
+        return base64.b64encode(base64.b64encode(iv + ciphertext))
+
+    def test_wrapped_secret_round_trips_through_acsr(self):
+        secret = b"0123456789abcdef0123456789abcdef01234567"
+        wrapped = self.wrap_secret(secret)
+
+        self.assertEqual(
+            [secret], drm_init.voucher_v4.unwrap_account_secrets(wrapped)
+        )
+
+    def test_plain_hex_secret_is_accepted(self):
+        secret = b"0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(
+            [secret], drm_init.voucher_v4.unwrap_account_secrets(secret)
+        )
+
+    def test_legacy_voucher_version_is_left_to_the_sdk_path(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            voucher_path = os.path.join(tmpdir, "voucher")
+            with open(voucher_path, "wb") as voucher_file:
+                voucher_file.write(b"voucher")
+
+            with mock.patch.object(
+                drm_init,
+                "_parse_voucher_envelope",
+                return_value={
+                    "version": 2,
+                    "lock_parameters": ["CLIENT_ID"],
+                    "voucher_id": "",
+                },
+            ):
+                self.assertIsNone(
+                    drm_init._try_account_secret_derivation(
+                        "/book.kfx", voucher_path, "SERIAL", []
+                    )
+                )
+
+    def test_candidates_are_deterministic_and_unique(self):
+        params = {
+            "ACCOUNT_SECRET": b"0123456789abcdef0123456789abcdef01234567",
+            "CLIENT_ID": b"G090G10512345678",
+        }
+        voucher_id = "amzn1.drm-voucher.v1.11111111-2222-3333-4444-555555555555"
+
+        first = drm_init.voucher_v4.derive_key_candidates(params, 10005, voucher_id)
+        second = drm_init.voucher_v4.derive_key_candidates(params, 10005, voucher_id)
+
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), len(set(first)))
+        for key in first:
+            self.assertEqual(32, len(key))
+        self.assertEqual(
+            [], drm_init.voucher_v4.derive_key_candidates(params, 2, voucher_id)
+        )
+
+    def test_extract_book_key_uses_account_secret_before_the_sdk(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kfx_path = os.path.join(tmpdir, "book.kfx")
+            voucher_path = os.path.join(tmpdir, "book.sdr", "assets", "voucher")
+            page_key = b"p" * 16
+            voucher_key = b"v" * 32
+
+            with mock.patch.object(
+                drm_init, "_find_voucher_for_kfx", return_value=voucher_path
+            ), mock.patch.object(
+                drm_init, "_read_device_serial", return_value="SERIAL"
+            ), mock.patch.object(
+                drm_init, "_read_account_secrets", return_value=["wrapped-secret"]
+            ), mock.patch.object(
+                drm_init,
+                "_try_account_secret_derivation",
+                return_value=(page_key, voucher_key),
+            ), mock.patch.object(
+                drm_init,
+                "_encryption_key_ids_for_book",
+                return_value=["key-id"],
+            ), mock.patch.object(
+                drm_init, "_extract_keys_with_hook"
+            ) as hook:
+                result = drm_init.extract_book_key(kfx_path, tmpdir, tmpdir)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual("account_secret", result["extractor"])
+            self.assertEqual(["key-id"], result["encryption_key_ids"])
+            hook.assert_not_called()
+            with open(os.path.join(tmpdir, "drm_keys.json")) as cache_file:
+                cache = json.load(cache_file)
+            self.assertEqual(
+                "70" * 16, cache["keys"]["key-id"]["page_key_128"]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ import time
 
 from io import BytesIO
 
-from dedrm import drmion, native_extractor
+from dedrm import drmion, native_extractor, voucher_v4
 
 # Shared metadata key prefix — keys starting with this are the shared
 # device metadata key, not per-book voucher keys.
@@ -109,6 +109,161 @@ def _find_voucher_for_kfx(kfx_path):
     if os.path.isfile(voucher_path):
         return voucher_path
     return None
+
+
+def _parse_voucher_envelope(voucher_data):
+    """Read a voucher envelope's version, lock parameters and voucher id.
+
+    Returns None when the data does not look like a VoucherEnvelope, so callers
+    can fall back to the SDK path rather than fail on an unexpected shape.
+    """
+    from dedrm.ion import BinaryIonParser, addprottable
+
+    def opener(data):
+        parser = BinaryIonParser(BytesIO(data))
+        addprottable(parser)
+        parser.reset()
+        return parser
+
+    envelope = opener(voucher_data)
+    if not envelope.hasnext():
+        return None
+    type_name = envelope.gettypename()
+    prefix = "com.amazon.drm.VoucherEnvelope@"
+    if not isinstance(type_name, str) or not type_name.startswith(prefix):
+        return None
+    try:
+        version = int(type_name[len(prefix):].split(".")[0])
+    except ValueError:
+        return None
+
+    info = {"version": version, "lock_parameters": [], "voucher_id": ""}
+    envelope.next()
+    envelope.stepin()
+    while envelope.hasnext():
+        envelope.next()
+        field = envelope.getfieldname()
+        if field == "voucher":
+            info["voucher_id"] = _parse_voucher_id(envelope.lobvalue())
+        elif field == "strategy":
+            if envelope.gettypename() != "com.amazon.drm.PIDv3@1.0":
+                continue
+            envelope.stepin()
+            while envelope.hasnext():
+                envelope.next()
+                if envelope.getfieldname() != "lock_parameters":
+                    continue
+                envelope.stepin()
+                while envelope.hasnext():
+                    envelope.next()
+                    info["lock_parameters"].append(envelope.stringvalue())
+                envelope.stepout()
+            envelope.stepout()
+    envelope.stepout()
+    return info
+
+
+def _parse_voucher_id(inner_voucher_data):
+    """Return the inner Voucher's id, or an empty string when it has none."""
+    from dedrm.ion import BinaryIonParser, addprottable
+
+    inner = BinaryIonParser(BytesIO(inner_voucher_data))
+    addprottable(inner)
+    inner.reset()
+    if not inner.hasnext():
+        return ""
+    inner.next()
+    if inner.gettypename() != "com.amazon.drm.Voucher@1.0":
+        return ""
+    voucher_id = ""
+    inner.stepin()
+    while inner.hasnext():
+        inner.next()
+        if inner.getfieldname() == "id":
+            voucher_id = inner.stringvalue()
+    inner.stepout()
+    return voucher_id
+
+
+def _try_account_secret_derivation(kfx_path, voucher_path, serial, secrets):
+    """Derive a book's page key from the account secret, without the SDK.
+
+    VoucherEnvelope versions from 10001 on key their ciphertext on the
+    ACCOUNT_SECRET lock parameter rather than on the device serial alone. The
+    Kindle SDK on firmware 5.20.x refuses to attach those vouchers
+    (``YJReaderSDKException: Failed to attach voucher [ErrorCode:48]``), so the
+    same derivation the SDK performs is done here in Python.
+
+    Returns ``(page_key, voucher_key)`` once a candidate decrypts the voucher
+    and is accepted by every DRMION blob of the book, or None when this
+    voucher is not one this path can open (older version, unknown lock
+    parameter, missing account secret, or no working candidate).
+    """
+    try:
+        with open(voucher_path, "rb") as voucher_file:
+            voucher_data = voucher_file.read()
+    except OSError:
+        return None
+
+    info = None
+    try:
+        info = _parse_voucher_envelope(voucher_data)
+    except Exception:
+        info = None
+    if not info or info["version"] not in voucher_v4.NEW_KEY_DERIVATION_VERSIONS:
+        return None
+
+    lock_parameters = info["lock_parameters"]
+    if any(name not in ("ACCOUNT_SECRET", "CLIENT_ID") for name in lock_parameters):
+        return None
+
+    candidate_secrets = []
+    for value in secrets or []:
+        for secret in voucher_v4.unwrap_account_secrets(value):
+            if secret not in candidate_secrets:
+                candidate_secrets.append(secret)
+    if not candidate_secrets:
+        candidate_secrets = [b""]
+
+    client_id = serial.encode("ascii", "ignore")
+    for secret in candidate_secrets:
+        values = {}
+        for name in lock_parameters:
+            values[name] = secret if name == "ACCOUNT_SECRET" else client_id
+        try:
+            voucher_keys = voucher_v4.derive_key_candidates(
+                values, info["version"], info["voucher_id"]
+            )
+        except Exception:
+            continue
+        for voucher_key in voucher_keys:
+            try:
+                page_key = _extract_page_key_from_data(voucher_data, voucher_key)
+            except Exception:
+                continue
+            valid, _ = _validate_page_key(kfx_path, page_key)
+            if valid:
+                return page_key, voucher_key
+    return None
+
+
+def _cache_page_key(cache_dir, serial, kfx_path, voucher_path, voucher_key, page_key):
+    """Record a page key in drm_keys.json and return its book and key ids."""
+    book_id = _derive_book_id(voucher_path)
+    cache_path = os.path.join(cache_dir, "drm_keys.json")
+    cache = _upgrade_key_cache(_load_key_cache(cache_path), serial)
+    key_ids = _store_page_key(
+        cache,
+        book_id,
+        voucher_path,
+        voucher_key,
+        page_key,
+        kfx_path,
+    )
+    os.makedirs(cache_dir, exist_ok=True)
+    with open(cache_path, "w") as cache_file:
+        json.dump(cache, cache_file, indent=2)
+    return book_id, key_ids
 
 
 def _iter_book_drmion_data(kfx_path):
@@ -274,8 +429,9 @@ def _native_book_fallback(kfx_path, voucher_path, plugin_dir, cache_dir, serial,
 def extract_book_key(kfx_path, plugin_dir, cache_dir):
     """Extract the decryption key for a single book.
 
-    Runs the device JVM with just that book's voucher, captures the key,
-    and updates drm_keys.json. Returns dict with success, book_id, etc.
+    Derives the voucher key from the account secret in Python when the
+    envelope uses the 10001+ scheme, otherwise runs the device SDK with the
+    LD_PRELOAD hook, then updates drm_keys.json. Returns a result dict.
     """
     secrets = _read_account_secrets()
     _preflight_check(secrets)
@@ -288,8 +444,27 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
     # Step 2: Read device serial
     serial = _read_device_serial()
 
+    # Step 3: Try the pure-Python account-secret derivation first. Vouchers
+    # from version 10001 on are keyed on the account secret, and newer firmware
+    # keeps its voucher crypto out of the hook's reach, so this path needs no
+    # JVM and is the supported one on 5.20.x.
+    derived = _try_account_secret_derivation(
+        kfx_path, voucher_path, serial, secrets
+    )
+    if derived:
+        page_key, voucher_key = derived
+        book_id, key_ids = _cache_page_key(
+            cache_dir, serial, kfx_path, voucher_path, voucher_key, page_key
+        )
+        return {
+            "ok": True,
+            "book_id": book_id,
+            "encryption_key_ids": key_ids,
+            "extractor": "account_secret",
+        }
+
     with _temporary_key_log() as key_log_path:
-        # Step 3: Run the Java extractor with just this voucher. The probe
+        # Step 4: Run the Java extractor with just this voucher. The probe
         # stops the per-secret iteration as soon as one run's captured keys
         # actually decrypt this book's voucher.
         try:
@@ -308,7 +483,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
                 kfx_path, voucher_path, plugin_dir, cache_dir, serial, error
             )
 
-        # Step 4: Parse captured keys
+        # Step 5: Parse captured keys
         keys = _parse_captured_keys(key_log_path)
         if not keys:
             return _native_book_fallback(
@@ -320,7 +495,7 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
                 "no keys captured from device",
             )
 
-        # Step 5: Extract page key
+        # Step 6: Extract page key
         voucher_key = _find_voucher_key(voucher_path, keys)
         if voucher_key is None:
             return _native_book_fallback(
@@ -357,21 +532,10 @@ def extract_book_key(kfx_path, plugin_dir, cache_dir):
 
         book_id = _derive_book_id(voucher_path)
 
-        # Step 6: Update drm_keys.json (merge into existing or create new)
-        cache_path = os.path.join(cache_dir, "drm_keys.json")
-        cache = _upgrade_key_cache(_load_key_cache(cache_path), serial)
-        key_ids = _store_page_key(
-            cache,
-            book_id,
-            voucher_path,
-            voucher_key,
-            page_key,
-            kfx_path,
+        # Step 7: Update drm_keys.json (merge into existing or create new)
+        book_id, key_ids = _cache_page_key(
+            cache_dir, serial, kfx_path, voucher_path, voucher_key, page_key
         )
-
-        os.makedirs(cache_dir, exist_ok=True)
-        with open(cache_path, "w") as f:
-            json.dump(cache, f, indent=2)
 
         return {"ok": True, "book_id": book_id, "encryption_key_ids": key_ids}
 
