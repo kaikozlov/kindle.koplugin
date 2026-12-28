@@ -89,6 +89,9 @@ describe("FileChooserExt native catalog hooks", function()
         assert(lfs.mkdir(subdir))
 
         LibraryIndex.getBooks = function()
+            if options.books then
+                return options.books(dir, subdir)
+            end
             return {
                 {
                     id = "direct",
@@ -99,7 +102,7 @@ describe("FileChooserExt native catalog hooks", function()
             }
         end
         local vlib = VirtualLibrary:new(LibraryIndex)
-        vlib:setSettings({ enable_virtual_library = true })
+        vlib:setSettings(options.settings or { enable_virtual_library = true })
         local library = KindleLibrary:new(vlib, options.cache_manager)
 
         local filemanager = FileManager:new({
@@ -431,5 +434,126 @@ describe("FileChooserExt native catalog hooks", function()
         assert.equals(fixture.dir, fc.path)
         assert.is_true(fc:onMenuSelect({ path = fixture.subdir }))
         assert.equals(fixture.subdir, fc.path)
+    end)
+
+    describe("with books listed in HOME", function()
+        local filemanagerutil = require("apps/filemanager/filemanagerutil")
+        local original_open
+
+        before_each(function()
+            original_open = filemanagerutil.openFile
+            G_reader_settings:saveSetting("collate", "strcoll")
+        end)
+
+        after_each(function()
+            filemanagerutil.openFile = original_open
+        end)
+
+        local function book(id, title, path)
+            return { id = id, display_name = title, source_path = path, open_mode = "direct" }
+        end
+
+        -- HOME holds two plain files; the catalog's books live in a subfolder, as downloads do.
+        local function home_fixture(catalog, settings)
+            local home = make_temp_dir()
+            G_reader_settings:saveSetting("home_dir", home)
+            write_file(home .. "/alpha.txt")
+            write_file(home .. "/zulu.txt")
+            local fixture = build_fixture({
+                root_path = home,
+                settings = settings or { enable_virtual_library = true, show_books_in_home = true },
+                books = function(_, subdir)
+                    if catalog then
+                        return catalog(home, subdir)
+                    end
+                    write_file(subdir .. "/zz-delivery-name.txt")
+                    return { book("mike", "mike book", subdir .. "/zz-delivery-name.txt") }
+                end,
+            })
+            fixture.home = home
+            fixture.file_chooser:refreshPath()
+            return fixture
+        end
+
+        local function file_names(file_chooser)
+            local names = {}
+            for _, item in ipairs(file_chooser.item_table) do
+                if item.is_file and (item.kindle_book_id or item.text == "alpha.txt" or item.text == "zulu.txt") then
+                    names[#names + 1] = item.text
+                end
+            end
+            return names
+        end
+
+        local function book_row(file_chooser, id)
+            for _, item in ipairs(file_chooser.item_table) do
+                if item.kindle_book_id == id then
+                    return item
+                end
+            end
+        end
+
+        it("leaves HOME as it was while the setting is off", function()
+            local fixture = home_fixture(nil, { enable_virtual_library = true })
+            assert.is_truthy(folder_entry(fixture.file_chooser))
+            assert.is_nil(book_row(fixture.file_chooser, "mike"))
+        end)
+
+        it("lists the books among the other files, in place of the folder", function()
+            local fixture = home_fixture()
+            local fc = fixture.file_chooser
+            assert.same({ "alpha.txt", "mike book", "zulu.txt" }, file_names(fc))
+            assert.is_nil(folder_entry(fc))
+
+            fc:changeToPath(fixture.subdir)
+            assert.is_nil(book_row(fc, "mike"))
+            fc:changeToPath("/")
+            assert.is_truthy(folder_entry(fc))
+        end)
+
+        it("lists a book that is already a file in HOME only once", function()
+            local fixture = home_fixture(function(dir)
+                return { book("alpha", "Alpha in the catalog", dir .. "/alpha.txt") }
+            end)
+            local rows = 0
+            for _, item in ipairs(fixture.file_chooser.item_table) do
+                if item.path == fixture.home .. "/alpha.txt" then
+                    rows = rows + 1
+                end
+            end
+            assert.equals(1, rows)
+            assert.is_truthy(book_row(fixture.file_chooser, "alpha"))
+        end)
+
+        it("opens a listed book through the catalog and comes back to HOME", function()
+            local fixture = home_fixture()
+            local fc = fixture.file_chooser
+            local opened
+            filemanagerutil.openFile = function(_, path, on_open)
+                opened = path
+                on_open()
+            end
+
+            assert.is_true(fc:onMenuSelect(book_row(fc, "mike")))
+
+            assert.equals(fixture.subdir .. "/zz-delivery-name.txt", opened)
+            assert.same({ origin_path = fixture.home }, fixture.library:takeReturnToLibraryRequest())
+        end)
+
+        it("keeps the folder when the catalog has no file to list", function()
+            local fixture = home_fixture(function()
+                return { { id = "cloud", display_name = "Cloud Book", open_mode = "blocked", block_reason = "missing_source" } }
+            end)
+            assert.is_truthy(folder_entry(fixture.file_chooser))
+            assert.is_nil(book_row(fixture.file_chooser, "cloud"))
+        end)
+
+        it("keeps the folder when the catalog cannot be read", function()
+            local fixture = home_fixture(function()
+                return nil, "cc.db is locked"
+            end)
+            assert.is_truthy(folder_entry(fixture.file_chooser))
+            assert.same({ "alpha.txt", "zulu.txt" }, file_names(fixture.file_chooser))
+        end)
     end)
 end)

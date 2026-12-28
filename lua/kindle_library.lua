@@ -117,7 +117,8 @@ function KindleLibrary:show(ui, force)
     return self.browsing
 end
 
-function KindleLibrary:openItem(item)
+--- @param return_path string|nil: Folder to come back to when the book was opened outside the catalog view.
+function KindleLibrary:openItem(item, return_path)
     local book = item and self.virtual_library:getBook(item.kindle_book_id)
     if not book then
         showInfo(_("Book entry is no longer available."))
@@ -140,9 +141,13 @@ function KindleLibrary:openItem(item)
     filemanagerutil.openFile(self.ui, book.source_path, function()
         -- Confirmation and preparation have succeeded. A cancelled or failed
         -- open must leave the catalog visible and must not schedule a return.
+        local origin_path = return_path
         if self.browsing then
-            self:requestReturnToLibrary(self.origin_path)
+            origin_path = self.origin_path
             self:leave()
+        end
+        if origin_path then
+            self:requestReturnToLibrary(origin_path)
         end
     end)
     return true
