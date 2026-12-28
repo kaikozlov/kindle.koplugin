@@ -696,6 +696,74 @@ describe("ReadingStateSync", function()
             restoreReadKindleState(sync, original)
         end)
 
+        it("should pull Kindle's exact position the first time KOReader opens a book", function()
+            local sync = ReadingStateSync:new()
+            sync:setEnabled(true)
+            setupPluginSettings(sync)
+            local original = mockReadKindleState(sync, { percent_read = 37, timestamp = 1000, status = "reading" })
+            sync.getAuthoritativeKindleXPointer = function()
+                return "/body/DocFragment/body/p/text().38", nil, { long = "ATwFAACbAAAA", pid = 442741, percent = 38 }
+            end
+            local ds = createMockDocSettings("/cache/book.epub")
+
+            assert.is_true(sync:syncFromKindleAutomatic("B007N6JEII", history_path, ds, "/cache/book.epub"))
+            assert.equals("/body/DocFragment/body/p/text().38", ds:readSetting("last_xpointer"))
+
+            restoreReadKindleState(sync, original)
+        end)
+
+        it("should pull the exact position when the shelf shows a stale 0%", function()
+            local sync = ReadingStateSync:new()
+            sync:setEnabled(true)
+            setupPluginSettings(sync)
+            local original = mockReadKindleState(sync, { percent_read = 0, timestamp = 1000, status = "" })
+            sync.getAuthoritativeKindleXPointer = function()
+                return "/body/DocFragment/body/p/text().38", nil, { long = "ATwFAACbAAAA", pid = 442741, percent = 38 }
+            end
+            local ds = createMockDocSettings("/cache/book.epub")
+
+            assert.is_true(sync:syncFromKindleAutomatic("B007N6JEII", history_path, ds, "/cache/book.epub"))
+            assert.equals("/body/DocFragment/body/p/text().38", ds:readSetting("last_xpointer"))
+
+            restoreReadKindleState(sync, original)
+        end)
+
+        it("should not pull when the shelf and the exact position are both at 0%", function()
+            local sync = ReadingStateSync:new()
+            sync:setEnabled(true)
+            setupPluginSettings(sync)
+            local original = mockReadKindleState(sync, { percent_read = 0, timestamp = 1000, status = "" })
+            sync.getAuthoritativeKindleXPointer = function()
+                return "/body/DocFragment/body/p/text().0", nil, { long = "ATwFAACaAAAA", pid = 0, percent = 0 }
+            end
+            local ds = createMockDocSettings("/cache/book.epub")
+
+            assert.is_false(sync:syncFromKindleAutomatic("B007N6JEII", history_path, ds, "/cache/book.epub"))
+            assert.equals(nil, ds:readSetting("last_xpointer"))
+
+            restoreReadKindleState(sync, original)
+        end)
+
+        for _, case in ipairs({ { koreader = 0.0011, writes = 0 }, { koreader = 0.9, writes = 1 } }) do
+            it("should make " .. case.writes .. " percentage-only writes closing at " .. case.koreader .. " over Kindle's 88%", function()
+                local sync = ReadingStateSync:new()
+                sync:setEnabled(true)
+                setupPluginSettings(sync)
+                sync.canUseExactNativeProgress = function()
+                    return false
+                end
+                local original_read = mockReadKindleState(sync, { percent_read = 88, timestamp = 1000, status = "reading" })
+                local original_write, writes = mockWriteKindleState(sync)
+                local ds = createMockDocSettings("/cache/book.epub", { percent_finished = case.koreader })
+
+                assert.equals(case.writes == 1, sync:syncToKindleAutomatic("B007N6JEII", history_path, ds, "/cache/book.epub"))
+                assert.equals(case.writes, #writes)
+
+                restoreReadKindleState(sync, original_read)
+                restoreWriteKindleState(sync, original_write)
+            end)
+        end
+
         it("should read and reverse-translate Kindle's exact LPR", function()
             local calls = {}
             local client = {

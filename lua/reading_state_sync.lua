@@ -361,7 +361,16 @@ function ReadingStateSync:canUseExactNativeProgress(cde_key, source_path, docume
     return self.helper_client:nativeProgressAvailable(content_key, source_path)
 end
 
+--- Percentage-only push. A 0% here usually means KOReader is still at the start
+--- of the book, so it never replaces progress Kindle already has.
 function ReadingStateSync:writeApproximateKindleState(cde_key, source_path, percent, timestamp)
+    if percent <= 0 then
+        local kindle_state = self:readKindleState(cde_key, source_path)
+        if kindle_state and (kindle_state.percent_read or 0) > 0 then
+            logger.warn("KindlePlugin: keeping Kindle progress; refusing to replace it with an approximate 0%")
+            return false
+        end
+    end
     return self:writeKindleState(cde_key, source_path, percent, timestamp)
 end
 
@@ -818,6 +827,9 @@ end
 
 --- Legacy automatic pull used when the exact KRDS bridge is unavailable.
 function ReadingStateSync:syncFromKindleApproximateAutomatic(cde_key, doc_settings, kindle_state, kr_timestamp, kr_percent, approval_handler)
+    if kindle_state.percent_read == 0 then
+        return false
+    end
     local same_percent = math.floor(kr_percent * 100) == math.floor(kindle_state.percent_read)
     if same_percent then
         return false
@@ -850,9 +862,6 @@ function ReadingStateSync:syncFromKindleAutomatic(cde_key, source_path, doc_sett
     if not kindle_state or not kindle_state.percent_read then
         return false
     end
-    if kindle_state.percent_read == 0 then
-        return false
-    end
 
     local doc_path = doc_settings.data and doc_settings.data.doc_path
     local kr_timestamp = getValidatedKOReaderTimestamp(doc_path)
@@ -870,6 +879,14 @@ function ReadingStateSync:syncFromKindleAutomatic(cde_key, source_path, doc_sett
             return self:syncFromKindleApproximateAutomatic(cde_key, doc_settings, kindle_state, kr_timestamp, kr_percent, approval_handler)
         end
         return false
+    end
+    -- The shelf percentage is display metadata: a stale 0% must not hide a real
+    -- exact position. Skip only when the exact position is at the start too.
+    if kindle_state.percent_read == 0 then
+        if (native_position.percent or 0) <= 0 then
+            return false
+        end
+        kindle_state.percent_read = native_position.percent
     end
     applyNativeTimestamp(kindle_state, native_position)
 
@@ -944,7 +961,10 @@ function ReadingStateSync:syncFromKindleAutomatic(cde_key, source_path, doc_sett
                 kindle_state
             )
         end
-        if kr_timestamp <= 0 or (kindle_state.timestamp or 0) <= 0 then
+        -- A book KOReader has never opened has no position of its own to protect.
+        -- Deferring it would open at the start and push that over Kindle's position on close.
+        local never_opened = kr_timestamp <= 0 and not koreader_xpointer and kr_percent == 0
+        if (kr_timestamp <= 0 and not never_opened) or (kindle_state.timestamp or 0) <= 0 then
             logger.warn("KindlePlugin: deferring first exact LPR pull without comparable timestamps")
             return false
         end
