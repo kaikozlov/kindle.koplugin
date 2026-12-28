@@ -12,6 +12,11 @@ local FileChooserExt = {
     kindle_library = nil,
 }
 
+local function isHome(path)
+    local home_dir = G_reader_settings:readSetting("home_dir") or Device.home_dir
+    return home_dir ~= nil and path == home_dir
+end
+
 local function shouldAddLibraryFolder(fc_self, path)
     if not FileChooserExt.applied or not fc_self or fc_self.name ~= "filemanager" then
         return false
@@ -19,11 +24,7 @@ local function shouldAddLibraryFolder(fc_self, path)
     if not FileChooserExt.virtual_library or not FileChooserExt.virtual_library:isActive() then
         return false
     end
-    if path == "/" then
-        return true
-    end
-    local home_dir = G_reader_settings:readSetting("home_dir") or Device.home_dir
-    return home_dir ~= nil and path == home_dir
+    return path == "/" or isHome(path)
 end
 
 local function findInsertPosition(item_table)
@@ -38,6 +39,55 @@ end
 function FileChooserExt:init(virtual_library, kindle_library)
     self.virtual_library = virtual_library
     self.kindle_library = kindle_library
+end
+
+-- HOME with the catalog's books among its files, sorted as the browser sorts
+-- them. Returns nil when there is no book file to list, so that the folder entry
+-- stays as the way into the catalog.
+function FileChooserExt:listBooksAmong(chooser, items)
+    local books, err = self.virtual_library:getBookEntries(chooser, false)
+    if not books then
+        logger.warn("KindlePlugin: could not list Kindle books in HOME:", err)
+        return nil
+    end
+    if #books == 0 then
+        return nil
+    end
+
+    -- A book may already be there as a plain file: keep only its catalog row.
+    local listed = {}
+    for _, row in ipairs(books) do
+        listed[row.path] = true
+        local book = self.virtual_library:getBook(row.kindle_book_id)
+        if book and book.source_path then
+            listed[book.source_path] = true
+        end
+    end
+
+    local entries, dirs, files = {}, {}, {}
+    for _, item in ipairs(items) do
+        if item.is_go_up then
+            entries[#entries + 1] = item
+        elseif not item.is_file then
+            dirs[#dirs + 1] = item
+        elseif not listed[item.path] then
+            files[#files + 1] = item
+        end
+    end
+    for _, row in ipairs(books) do
+        files[#files + 1] = row
+    end
+
+    -- Same rule as FileChooser:genItemTable for folders and files.
+    local collate = chooser:getCollate()
+    if collate.can_collate_mixed and G_reader_settings:isTrue("collate_mixed") then
+        table.move(dirs, 1, #dirs, #files + 1, files)
+        dirs = {}
+    end
+    table.sort(files, chooser:getSortingFunction(collate, G_reader_settings:isTrue("reverse_collate")))
+    table.move(dirs, 1, #dirs, #entries + 1, entries)
+    table.move(files, 1, #files, #entries + 1, entries)
+    return entries
 end
 
 function FileChooserExt:attach(file_chooser, FileChooser)
@@ -87,6 +137,10 @@ function FileChooserExt:attach(file_chooser, FileChooser)
                 end
             end
             if add_launcher then
+                local merged = self.virtual_library.settings.show_books_in_home == true and isHome(path) and self:listBooksAmong(chooser, entries)
+                if merged then
+                    return merged
+                end
                 table.insert(entries, findInsertPosition(entries), self.virtual_library:createVirtualFolderEntry(path))
             end
             return entries
@@ -140,6 +194,8 @@ function FileChooserExt:apply(FileChooser)
                 elseif item.kindle_book_id and (item.kindle_unavailable or not chooser.ui.selected_files) then
                     return self.kindle_library:openItem(item)
                 end
+            elseif item.kindle_book_id and not chooser.ui.selected_files then
+                return self.kindle_library:openItem(item, chooser.path)
             end
         end
         return original.onMenuSelect(chooser, item)

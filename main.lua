@@ -51,6 +51,7 @@ end
 local default_settings = {
     enable_virtual_library = true,
     virtual_library_cover_path = "",
+    show_books_in_home = false,
     cache_dir = DataStorage:getFullDataDir() .. "/cache/kindle.koplugin",
     index_ttl_seconds = 300,
     sync_reading_state = false,
@@ -555,6 +556,32 @@ function KindlePlugin:createVirtualLibraryToggleMenuItem()
     }
 end
 
+--- Creates the toggle that lists catalog books in HOME itself.
+--- @return table: Menu item configuration.
+function KindlePlugin:createBooksInHomeMenuItem()
+    return {
+        text = _("Show books in home folder"),
+        help_text = _(
+            "List Kindle books among the files of the home folder, instead of inside the Kindle Library folder. "
+                .. "Books that are not downloaded stay in Browse Kindle Library."
+        ),
+        enabled_func = function()
+            return self.settings.enable_virtual_library ~= false
+        end,
+        checked_func = function()
+            return self.settings.show_books_in_home == true
+        end,
+        callback = function()
+            self.settings.show_books_in_home = not self.settings.show_books_in_home
+            self:saveSettings()
+            local file_chooser = self.ui and self.ui.file_chooser
+            if file_chooser then
+                file_chooser:refreshPath()
+            end
+        end,
+    }
+end
+
 --- Creates virtual library cover path configuration menu item.
 --- @return table: Menu item configuration.
 function KindlePlugin:createVirtualLibraryCoverMenuItem()
@@ -965,6 +992,7 @@ function KindlePlugin:addToMainMenu(menu_items)
         self:createClearCacheMenuItem(),
         self:createVirtualLibraryToggleMenuItem(),
         self:createVirtualLibraryCoverMenuItem(),
+        self:createBooksInHomeMenuItem(),
         self:createSyncToggleMenuItem(),
         self:createManualSyncMenuItem(),
         self:createSyncBehaviorMenuItem(),

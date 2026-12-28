@@ -52,6 +52,7 @@ Menu locations: **Menu → Tools → More tools → Kindle Library**
 | FROM / TO Kindle sync settings | Per-direction rules for newer/older progress: Always sync, Ask me, or Never |
 | Virtual Library Enabled | Show the Kindle Library folder in the file browser |
 | Virtual Library Folder Cover | Set a custom cover image for the folder entry |
+| Show books in home folder | List the books among your files instead of in the Kindle Library folder (off by default) |
 | Clear Book Keys | Clear cached per-book keys; re-extracted when needed |
 | Clear Kindle Cache | Delete all prepared books; disabled while a book is open |
 | Refresh Kindle Index | Rescan the on-device library for new/removed books |

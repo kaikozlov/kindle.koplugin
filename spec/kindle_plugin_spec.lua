@@ -201,6 +201,35 @@ describe("KindlePlugin", function()
         assert.is_false(menu_items.kindle_plugin.sub_item_table[2].enabled_func())
     end)
 
+    it("offers listing books in HOME, off by default, and redraws the browser on toggle", function()
+        local redraws = 0
+        local instance = newPlugin(nil, {
+            menu = { registerToMainMenu = function() end },
+            file_chooser = {
+                refreshPath = function()
+                    redraws = redraws + 1
+                end,
+            },
+        })
+        local menu_items = {}
+        instance:addToMainMenu(menu_items)
+        local item
+        for _, candidate in ipairs(menu_items.kindle_plugin.sub_item_table) do
+            if candidate.text == "Show books in home folder" then
+                item = candidate
+            end
+        end
+        assert.is_truthy(item)
+        assert.is_false(item.checked_func())
+        assert.is_true(item.enabled_func())
+
+        item.callback()
+
+        assert.is_true(item.checked_func())
+        assert.is_true(G_reader_settings:readSetting("kindle_plugin").show_books_in_home)
+        assert.equals(1, redraws)
+    end)
+
     it("keeps safe menu actions reachable inside ReaderUI and gates live-state hazards", function()
         local instance = newPlugin({ sync_reading_state = true }, {
             document = { file = "/tmp/book.epub" },
@@ -217,13 +246,13 @@ describe("KindlePlugin", function()
         assert.is_true(items[1].enabled_func()) -- Browse Kindle Library
         assert.is_true(items[2].enabled_func()) -- Refresh Kindle Index
         assert.is_nil(items[3].enabled_func) -- Clear Book Keys
-        assert.is_true(items[7].checked_func()) -- Sync reading state with Kindle
-        assert.is_true(items[9].enabled_func()) -- Sync behavior
+        assert.is_true(items[8].checked_func()) -- Sync reading state with Kindle
+        assert.is_true(items[10].enabled_func()) -- Sync behavior
 
         -- These operate on persisted cache/DocSettings state and must not race
         -- the live document.
         assert.is_false(items[4].enabled_func()) -- Clear Kindle Cache
-        assert.is_false(items[8].enabled_func()) -- Sync all books now
+        assert.is_false(items[9].enabled_func()) -- Sync all books now
 
         items[1].callback()
         local info = UIManager._shown_widgets[#UIManager._shown_widgets]
