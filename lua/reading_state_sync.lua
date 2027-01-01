@@ -341,6 +341,18 @@ function ReadingStateSync:getBookTitle(cde_key, doc_settings)
     return "Unknown Book"
 end
 
+--- Whether a document path is a converted EPUB from the plugin's own cache.
+--- Those files carry the plugin-owned data-kfx-* anchors the exact position
+--- bridge relies on; a plain EPUB of the same book has none.
+function ReadingStateSync:isConvertedCacheEpub(document_path)
+    local cache_dir = self.virtual_library and self.virtual_library.settings and self.virtual_library.settings.cache_dir
+    if type(cache_dir) ~= "string" or cache_dir == "" then
+        return true
+    end
+    local escaped = cache_dir:gsub("/+$", ""):gsub("([^%w])", "%%%1")
+    return document_path:match("^" .. escaped .. "/[^/]+%.epub$") ~= nil
+end
+
 --- Return whether this book can use exact Kindle coordinate synchronization.
 --- Converted EPUBs require plugin-owned data-kfx-* anchors; the bundled
 --- HelperClient performs the device, sidecar, and Kindle content-key checks.
@@ -349,6 +361,11 @@ function ReadingStateSync:canUseExactNativeProgress(cde_key, source_path, docume
     -- plugin-owned data-kfx-* anchors. Direct PDFs/MOBI/etc. use catalog
     -- percentage synchronization.
     if document_path ~= nil and (type(document_path) ~= "string" or not document_path:lower():match("%.epub$")) then
+        return false
+    end
+    -- An EPUB outside the plugin cache is not a converted copy: it has no
+    -- anchors to translate with, so it has to stay on percentage sync.
+    if document_path ~= nil and not self:isConvertedCacheEpub(document_path) then
         return false
     end
     if not self.helper_client or type(self.helper_client.nativeProgressAvailable) ~= "function" then
@@ -833,6 +850,12 @@ function ReadingStateSync:syncFromKindleApproximateAutomatic(cde_key, doc_settin
     local sync_completed = false
     self:syncIfApproved(true, kindle_is_newer, function()
         sync_completed = self:applyKindleStateToKOReader(kindle_state, doc_settings, kr_timestamp)
+        -- A percentage-only pull has no exact position to stage, so the sidecar
+        -- is the only record of it. Flush it now: without the flush an unclean
+        -- exit (sleep, kill, crash) loses the pulled position.
+        if sync_completed and type(doc_settings.flush) == "function" then
+            doc_settings:flush()
+        end
     end, sync_details, approval_handler)
     return sync_completed
 end
