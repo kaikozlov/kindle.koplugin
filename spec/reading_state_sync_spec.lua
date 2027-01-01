@@ -464,6 +464,105 @@ describe("ReadingStateSync", function()
             RealDocSettings:_clearSidecars()
         end)
 
+        it("should flush the sidecar after a percentage-only pull", function()
+            local sync = ReadingStateSync:new({
+                nativeProgressAvailable = function()
+                    return false
+                end,
+            })
+            sync:setEnabled(true)
+            setupPluginSettings(sync)
+            RealDocSettings:_setSidecarFile(history_path, true)
+            local original = mockReadKindleState(sync, {
+                percent_read = 80,
+                timestamp = 1762700000,
+                status = "reading",
+                kindle_status = 1,
+            })
+            local ds = createMockDocSettings(history_path, {
+                percent_finished = 0.3,
+                summary = { status = "reading" },
+            })
+            local flushes = 0
+            ds.flush = function()
+                flushes = flushes + 1
+            end
+
+            assert.is_true(sync:syncFromKindleAutomatic("B007N6JEII", history_path, ds))
+            assert.equals(0.8, ds:readSetting("percent_finished"))
+            assert.equals(1, flushes)
+
+            restoreReadKindleState(sync, original)
+            RealDocSettings:_clearSidecars()
+        end)
+
+        it("should not flush when the percentage-only pull is refused", function()
+            local sync = ReadingStateSync:new({
+                nativeProgressAvailable = function()
+                    return false
+                end,
+            })
+            sync:setEnabled(true)
+            setupPluginSettings(sync)
+            sync.plugin.settings.enable_sync_from_kindle = false
+            RealDocSettings:_setSidecarFile(history_path, true)
+            local original = mockReadKindleState(sync, {
+                percent_read = 80,
+                timestamp = 1762700000,
+                status = "reading",
+                kindle_status = 1,
+            })
+            local ds = createMockDocSettings(history_path, {
+                percent_finished = 0.3,
+                summary = { status = "reading" },
+            })
+            local flushes = 0
+            ds.flush = function()
+                flushes = flushes + 1
+            end
+
+            assert.is_false(sync:syncFromKindleAutomatic("B007N6JEII", history_path, ds))
+            assert.equals(0.3, ds:readSetting("percent_finished"))
+            assert.equals(0, flushes)
+
+            restoreReadKindleState(sync, original)
+            RealDocSettings:_clearSidecars()
+        end)
+
+        it("should use percentage sync for an EPUB outside the plugin cache", function()
+            local sync = ReadingStateSync:new({
+                nativeProgressAvailable = function()
+                    return true
+                end,
+            })
+            sync:setEnabled(true)
+            setupPluginSettings(sync)
+            sync:setVirtualLibrary({
+                settings = { cache_dir = "/cache" },
+            })
+            local source_path = "/mnt/us/documents/Other_B007N6JEII.kfx"
+            RealDocSettings:_setSidecarFile("/mnt/us/books/Other.epub", true)
+            local original = mockReadKindleState(sync, {
+                percent_read = 80,
+                timestamp = 1762700000,
+                status = "reading",
+                kindle_status = 1,
+            })
+            sync.getAuthoritativeKindleXPointer = function()
+                error("an EPUB outside the cache must not attempt exact translation")
+            end
+            local ds = createMockDocSettings("/mnt/us/books/Other.epub", {
+                percent_finished = 0.3,
+                summary = { status = "reading" },
+            })
+
+            assert.is_true(sync:syncFromKindleAutomatic("B007N6JEII", source_path, ds, "/mnt/us/books/Other.epub"))
+            assert.equals(0.8, ds:readSetting("percent_finished"))
+
+            restoreReadKindleState(sync, original)
+            RealDocSettings:_clearSidecars()
+        end)
+
         it("does not let Kindle readState gate valid progress", function()
             local sync = ReadingStateSync:new({
                 nativeProgressAvailable = function()
@@ -2084,6 +2183,36 @@ describe("ReadingStateSync", function()
             local summary = ds:readSetting("summary")
             assert.equals("reading", summary.status)
             assert.equals(os.date("%Y-%m-%d", os.time()), summary.modified)
+        end)
+    end)
+
+    describe("isConvertedCacheEpub", function()
+        it("should accept only EPUBs directly inside the configured cache directory", function()
+            local sync = ReadingStateSync:new()
+            sync:setVirtualLibrary({
+                settings = { cache_dir = "/cache" },
+            })
+
+            assert.is_true(sync:isConvertedCacheEpub("/cache/B007N6JEII.epub"))
+            assert.is_false(sync:isConvertedCacheEpub("/mnt/us/books/Book.epub"))
+            assert.is_false(sync:isConvertedCacheEpub("/cache/sub/Book.epub"))
+            assert.is_false(sync:isConvertedCacheEpub("/cache/Book.epub.bak"))
+        end)
+
+        it("should tolerate a trailing slash on the cache directory", function()
+            local sync = ReadingStateSync:new()
+            sync:setVirtualLibrary({
+                settings = { cache_dir = "/cache/" },
+            })
+
+            assert.is_true(sync:isConvertedCacheEpub("/cache/B007N6JEII.epub"))
+            assert.is_false(sync:isConvertedCacheEpub("/mnt/us/books/B007N6JEII.epub"))
+        end)
+
+        it("should not restrict paths when no cache directory is known", function()
+            local sync = ReadingStateSync:new()
+
+            assert.is_true(sync:isConvertedCacheEpub("/mnt/us/books/Book.epub"))
         end)
     end)
 end)

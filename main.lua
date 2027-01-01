@@ -292,13 +292,18 @@ function KindlePlugin:recoverMissedDocSettingsLoad(doc_settings, document)
 
     local after_xpointer = doc_settings:readSetting("last_xpointer")
     local after_percent = doc_settings:readSetting("percent_finished") or 0
+    -- A percentage-only pull stores percent_finished without an xpointer, and
+    -- the reader has already restored its (missing) position from last_xpointer
+    -- by this point. Apply the pulled percent when no xpointer exists at all,
+    -- not only when the pull changed the percent.
+    local percent_without_xpointer = after_percent > 0 and after_xpointer == nil
     if self.ui.rolling then
         if after_xpointer and after_xpointer ~= before_xpointer and self.ui.rolling.onGotoXPointer then
             self.ui.rolling:onGotoXPointer(after_xpointer)
-        elseif after_percent ~= before_percent and self.ui.rolling.onGotoPercent then
+        elseif (after_percent ~= before_percent or percent_without_xpointer) and self.ui.rolling.onGotoPercent then
             self.ui.rolling:onGotoPercent(after_percent * 100)
         end
-    elseif self.ui.paging and after_percent ~= before_percent and self.ui.paging.onGotoPercent then
+    elseif self.ui.paging and (after_percent ~= before_percent or percent_without_xpointer) and self.ui.paging.onGotoPercent then
         self.ui.paging:onGotoPercent(after_percent * 100)
     end
 end
