@@ -204,6 +204,40 @@ describe("native KOReader sync lifecycle", function()
         assert.equals(1, verify_count)
     end)
 
+    it("reopens at the pulled percent when a late percentage pull left no xpointer", function()
+        local book = {
+            id = "book",
+            cde_key = "B000000001",
+            source_path = "/documents/book.kfx",
+            open_mode = "convert",
+        }
+        -- Sidecar from an earlier percentage-only pull: percent only, no xpointer.
+        local settings = fakeSettings({ percent_finished = 0.4 })
+        local jumped
+        ReadingStateSync.syncFromKindleAutomatic = function()
+            return false
+        end
+
+        buildReaderPlugin(book, "/cache/book.epub", settings)
+        instance.ui.rolling = {
+            onGotoPercent = function(_, percent)
+                jumped = percent
+            end,
+            onGotoXPointer = function()
+                error("a percent-only reopen must not use the xpointer path")
+            end,
+        }
+        -- Model a consumed DocSettingsLoad: the late pull runs from the
+        -- post-ReaderReady callback after ReaderRolling already rendered.
+        instance._automatic_sync_open_document = nil
+        instance._doc_settings_load_document = "/other.epub"
+
+        assert.is_function(post_reader_ready_callback)
+        post_reader_ready_callback()
+
+        assert.equals(40, jumped)
+    end)
+
     it("stages last_page for a silent pull into a paging document", function()
         local book = {
             id = "pdf",
