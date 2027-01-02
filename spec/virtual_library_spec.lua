@@ -432,4 +432,67 @@ describe("VirtualLibrary native catalog rows", function()
         assert.equals(listed, files[1].path)
         assert.equals(0, #unavailable)
     end)
+
+    describe("extra_books_root", function()
+        local books = {
+            {
+                id = "b1",
+                title = "The Jakarta Method: Washington's Anticommunist Crusade and the Mass Murder Program",
+                display_name = "The Jakarta Method",
+                source_path = "/mnt/us/documents/Jakarta.kfx",
+                open_mode = "convert",
+            },
+            {
+                id = "b2",
+                title = "Poor Things",
+                display_name = "Poor Things",
+                source_path = "/mnt/us/documents/Poor Things.azw3",
+                open_mode = "convert",
+            },
+        }
+
+        local function new_vlib()
+            local vlib = VirtualLibrary:new({
+                getBooks = function()
+                    return books
+                end,
+            })
+            vlib:setSettings({ cache_dir = "/cache", extra_books_root = "/mnt/us/books/" })
+            return vlib
+        end
+
+        it("maps a user-side EPUB to its cc.db book by title tokens", function()
+            local vlib = new_vlib()
+            local book = vlib:getBook(
+                "/mnt/us/books/Vincent Bevins - The Jakarta Method_ Washington's Anticommunist Crusade and the Mass Murder Program (39).epub"
+            )
+            assert.equals(books[1], book)
+        end)
+
+        it("does not map a filename that shares too few title tokens", function()
+            local vlib = new_vlib()
+            assert.is_nil(vlib:getBook("/mnt/us/books/Poor Things (12).epub"))
+            assert.is_nil(vlib:getBook("/mnt/us/books/Unrelated Novel (7).epub"))
+        end)
+
+        it("binds the matched path so repeat lookups skip the title scan", function()
+            local vlib = new_vlib()
+            local path = "/mnt/us/books/Vincent Bevins - The Jakarta Method_ Washington's Anticommunist Crusade and the Mass Murder Program (39).epub"
+            assert.equals(books[1], vlib:getBook(path))
+            assert.equals(books[1], vlib.books_by_real_path[path])
+        end)
+
+        it("stays inert when extra_books_root is not configured", function()
+            local calls = 0
+            local vlib = VirtualLibrary:new({
+                getBooks = function()
+                    calls = calls + 1
+                    return books
+                end,
+            })
+            vlib:setSettings({ cache_dir = "/cache" })
+            assert.is_nil(vlib:getBook("/mnt/us/books/anything.epub"))
+            assert.equals(0, calls)
+        end)
+    end)
 end)
