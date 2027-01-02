@@ -30,6 +30,19 @@ end
 
 function VirtualLibrary:setSettings(settings)
     self.settings = settings or {}
+    self.extra_title_index = nil
+end
+
+--- Optional user-side directory of EPUBs (e.g. delivered by a sync tool)
+--- whose files are matched to a cc.db entry by title tokens, so reading
+--- state sync applies to them as well. Empty string disables the fallback.
+function VirtualLibrary:extraBooksRoot()
+    local root = self.settings and self.settings.extra_books_root
+    if type(root) ~= "string" then
+        return ""
+    end
+    root = root:gsub("/+$", "")
+    return root
 end
 
 function VirtualLibrary:setCacheManager(cache_manager)
@@ -51,6 +64,58 @@ local function isKindleSourcePath(path)
     return extension == "kfx" or extension == "azw" or extension == "azw3" or extension == "mobi"
 end
 
+local function titleTokens(s)
+    local set = {}
+    s = (s or ""):lower():gsub("[^%w]+", " ")
+    for w in s:gmatch("%S+") do
+        if #w >= 4 then
+            set[w] = true
+        end
+    end
+    return set
+end
+
+--- Match a user-side EPUB to its cc.db book by filename tokens against the
+--- catalog title tokens. Used only when the exact path is not already mapped.
+function VirtualLibrary:matchExtraBook(path)
+    if not self.extra_title_index or #self.extra_title_index == 0 then
+        return nil
+    end
+    local base = path:match("([^/]+)$") or path
+    base = base:gsub("%.[A-Za-z0-9]+$", "")
+    local q = titleTokens(base)
+    local nq = 0
+    for _ in pairs(q) do
+        nq = nq + 1
+    end
+    if nq == 0 then
+        return nil
+    end
+    local best, best_score = nil, 0
+    for _, entry in ipairs(self.extra_title_index) do
+        local inter, nb = 0, 0
+        for w in pairs(q) do
+            if entry.tokens[w] then
+                inter = inter + 1
+            end
+        end
+        if inter >= 4 then
+            for _ in pairs(entry.tokens) do
+                nb = nb + 1
+            end
+            local score = inter / math.min(nq, nb)
+            if score > best_score then
+                best, best_score = entry.book, score
+            end
+        end
+    end
+    if best and best_score >= 0.4 then
+        logger.info("KindlePlugin: matched extra EPUB by title:", best.title)
+        return best
+    end
+    return nil
+end
+
 local function sanitizeDisplayName(name)
     local cleaned = (name or "Untitled"):gsub("[/\\]+", " "):gsub("%s+", " ")
     cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
@@ -66,6 +131,11 @@ function VirtualLibrary:buildMappings(force)
 
     self.books_by_id = {}
     self.books_by_real_path = {}
+
+    self.extra_title_index = {}
+    for _, book in ipairs(books) do
+        table.insert(self.extra_title_index, { book = book, tokens = titleTokens(book.title) })
+    end
 
     for _, book in ipairs(books) do
         self.books_by_id[book.id] = book
@@ -120,11 +190,23 @@ function VirtualLibrary:getBook(path_or_id)
             or isPathWithin(path_or_id, cache_dir)
             or isPathWithin(path_or_id, self.KINDLE_DOCUMENTS_ROOT)
             or isKindleSourcePath(path_or_id)
+            or isPathWithin(path_or_id, self:extraBooksRoot())
         )
     if not self.mapping_attempted and should_build then
         local books = self:buildMappings(false)
         if books then
-            return self.books_by_id[path_or_id] or self.books_by_real_path[path_or_id]
+            local mapped = self.books_by_id[path_or_id] or self.books_by_real_path[path_or_id]
+            if mapped then
+                return mapped
+            end
+        end
+    end
+
+    if type(path_or_id) == "string" and isPathWithin(path_or_id, self:extraBooksRoot()) then
+        local extra = self:matchExtraBook(path_or_id)
+        if extra then
+            self.books_by_real_path[path_or_id] = extra
+            return extra
         end
     end
 

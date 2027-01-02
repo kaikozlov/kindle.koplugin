@@ -51,6 +51,7 @@ end
 local default_settings = {
     enable_virtual_library = true,
     virtual_library_cover_path = "",
+    extra_books_root = "",
     cache_dir = DataStorage:getFullDataDir() .. "/cache/kindle.koplugin",
     index_ttl_seconds = 300,
     sync_reading_state = false,
